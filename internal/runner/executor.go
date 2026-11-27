@@ -457,7 +457,23 @@ func withAttemptTimeout(parent context.Context, timeout time.Duration) (context.
 // deadline set by the caller.
 func attemptEnded(ctx context.Context, timeout time.Duration) error {
 	if errors.Is(context.Cause(ctx), errAttemptTimeout) {
-		return fmt.Errorf("automation exceeded timeout %s: %w", timeout, ctx.Err())
+		return fmt.Errorf("automation exceeded timeout %s: %w: %w", timeout, domain.ErrRunTimeout, ctx.Err())
 	}
 	return fmt.Errorf("automation interrupted: %w", ctx.Err())
+}
+
+// Automation commands may use the standard temporary-failure and permission
+// exit statuses to describe an upstream dependency failure.
+func automationExitReason(execution domain.Execution, code int) error {
+	if !execution.DependencyExitCodes {
+		return nil
+	}
+	switch code {
+	case 75:
+		return domain.ErrUpstreamUnavailable
+	case 77:
+		return domain.ErrUpstreamAuthentication
+	default:
+		return nil
+	}
 }

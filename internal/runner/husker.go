@@ -315,9 +315,12 @@ func (r *HuskerRunner) Execute(parent context.Context, run domain.RunnableRun) (
 		return Result{Logs: logs}, fmt.Errorf("execute automation in husker VM: %w", executeErr)
 	}
 	if response.ExitCode == 124 {
-		return Result{Logs: logs}, fmt.Errorf("automation exceeded timeout %s", runtimeTimeout)
+		return Result{Logs: logs}, fmt.Errorf("automation exceeded timeout %s: %w", runtimeTimeout, domain.ErrRunTimeout)
 	}
 	if response.ExitCode != 0 {
+		if reason := automationExitReason(run.Manifest.Execution, response.ExitCode); reason != nil {
+			return Result{Logs: logs}, fmt.Errorf("automation process exited with code %d: %w", response.ExitCode, reason)
+		}
 		return Result{Logs: logs}, fmt.Errorf("automation process exited with code %d", response.ExitCode)
 	}
 

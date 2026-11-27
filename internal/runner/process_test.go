@@ -369,6 +369,35 @@ func TestProcessRunnerStopsDescendantsOfACancelledAttempt(t *testing.T) {
 	}
 }
 
+func TestProcessRunnerClassifiesDependencyExitCodesOnlyWhenEnabled(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fixture is POSIX-specific")
+	}
+	for _, tc := range []struct {
+		status  string
+		enabled bool
+		want    error
+	}{
+		{"75", true, domain.ErrUpstreamUnavailable},
+		{"77", true, domain.ErrUpstreamAuthentication},
+		{"77", false, nil},
+	} {
+		_, err := runner.NewProcessRunner().Execute(context.Background(), domain.RunnableRun{
+			Run:          domain.Run{ID: "run_exit", AutomationID: "example", RevisionID: "rev_test"},
+			ArtifactPath: t.TempDir(),
+			Manifest: domain.Manifest{
+				Runtime:   domain.Runtime{Language: "shell", Command: []string{"sh", "-c", "exit " + tc.status}},
+				Execution: domain.Execution{DependencyExitCodes: tc.enabled},
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), tc.status) ||
+			errors.Is(err, domain.ErrUpstreamUnavailable) != (tc.want == domain.ErrUpstreamUnavailable) ||
+			errors.Is(err, domain.ErrUpstreamAuthentication) != (tc.want == domain.ErrUpstreamAuthentication) {
+			t.Fatalf("exit %s with dependency exit codes enabled=%v: error = %v, want reason %v", tc.status, tc.enabled, err, tc.want)
+		}
+	}
+}
+
 func TestProcessRunnerReportsItsOwnTimeoutAsATimeout(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell fixture is POSIX-specific")

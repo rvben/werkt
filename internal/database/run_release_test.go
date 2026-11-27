@@ -138,7 +138,7 @@ func TestRunnerCapacityDefersAndAlertsUntilSuccessfulRun(t *testing.T) {
 		t.Helper()
 		var gotCapacity, gotOther, gotRecovered int
 		if err := fixture.admin.QueryRow(ctx, `SELECT count(*) FILTER (WHERE payload->>'reason' = 'runner_capacity'),
-			count(*) FILTER (WHERE payload->>'reason' IS NULL) FROM notification_events WHERE event_type = 'run.failed'`).Scan(&gotCapacity, &gotOther); err != nil {
+			count(*) FILTER (WHERE payload->>'reason' = 'run_failed') FROM notification_events WHERE event_type = 'run.failed'`).Scan(&gotCapacity, &gotOther); err != nil {
 			t.Fatal(err)
 		}
 		if err := fixture.admin.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE action = 'run.capacity_recovered'`).Scan(&gotRecovered); err != nil {
@@ -180,6 +180,77 @@ func TestRunnerCapacityDefersAndAlertsUntilSuccessfulRun(t *testing.T) {
 	makeDue()
 	fail(acquire(), domain.ErrRunnerCapacity)
 	assertEvents(2, 1, 1)
+}
+
+func TestRunFailureIncidentWaitsForTwoFreshSuccesses(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	fixture := newRunFixture(t, ctx, 2)
+	const worker = "incident-test"
+	acquire := func() *domain.RunnableRun {
+		t.Helper()
+		run, err := fixture.store.AcquireRun(ctx, worker, time.Minute)
+		if err != nil || run == nil {
+			t.Fatalf("acquire run=%#v err=%v", run, err)
+		}
+		return run
+	}
+	first := acquire()
+	next := func(key string) *domain.RunnableRun {
+		t.Helper()
+		if _, created, err := fixture.store.EnqueueManualRun(ctx, first.AutomationID, key, first.RevisionID, json.RawMessage(`{}`), "agent:test"); err != nil || !created {
+			t.Fatalf("enqueue created=%v err=%v", created, err)
+		}
+		return acquire()
+	}
+	fail := func(run *domain.RunnableRun) {
+		t.Helper()
+		if err := fixture.store.FailRun(ctx, run.Run, worker, "private traceback", domain.ErrUpstreamAuthentication); err != nil {
+			t.Fatal(err)
+		}
+	}
+	succeed := func(run *domain.RunnableRun) {
+		t.Helper()
+		if err := fixture.store.CompleteRun(ctx, *run, worker, "", nil, nil, domain.RunControl{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertEvents := func(failures, recoveries, count int) {
+		t.Helper()
+		var gotFailures, gotRecoveries, gotCount int
+		err := fixture.admin.QueryRow(ctx, `
+			SELECT count(*) FILTER (WHERE event_type = 'run.failed'),
+			       count(*) FILTER (WHERE event_type = 'run.recovered'),
+			       COALESCE(max((payload->>'failureCount')::integer), 0)
+			FROM notification_events WHERE payload->>'reason' = 'upstream_authentication'`,
+		).Scan(&gotFailures, &gotRecoveries, &gotCount)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotFailures != failures || gotRecoveries != recoveries || gotCount != count {
+			t.Fatalf("failure/recovery events and count = %d/%d/%d, want %d/%d/%d", gotFailures, gotRecoveries, gotCount, failures, recoveries, count)
+		}
+	}
+	alreadyRunning := next("already-running")
+	fail(first)
+	if row := fixture.row(t, ctx); row.status != domain.RunFailed || row.attempt != 1 {
+		t.Fatalf("authentication failure retried: %+v", row)
+	}
+	assertEvents(1, 0, 0)
+	succeed(alreadyRunning)
+	ignored := next("ignored-webhook")
+	if err := fixture.store.CompleteRun(ctx, *ignored, worker, "", nil, nil, domain.RunControl{SkipRecovery: true}); err != nil {
+		t.Fatal(err)
+	}
+	succeed(next("first-healthy"))
+	assertEvents(1, 0, 0)
+	fail(next("flap"))
+	succeed(next("second-healthy"))
+	assertEvents(1, 0, 0)
+	succeed(next("third-healthy"))
+	assertEvents(1, 1, 2)
+	fail(next("new-incident"))
+	assertEvents(2, 1, 2)
 }
 
 func TestReleaseRunRequeuesTheSameAttemptForImmediatePickup(t *testing.T) {

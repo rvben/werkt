@@ -38,6 +38,8 @@ func Render(eventType, automationID, subjectID string, payload json.RawMessage, 
 		URLTitle    string    `json:"urlTitle"`
 		ExpiresAt   time.Time `json:"expiresAt"`
 		Attempts    int       `json:"attempts"`
+		Reason      string    `json:"reason"`
+		Failures    int       `json:"failureCount"`
 	}
 	if err := json.Unmarshal(payload, &data); err != nil {
 		return Message{}, fmt.Errorf("decode notification payload: %w", err)
@@ -54,7 +56,7 @@ func Render(eventType, automationID, subjectID string, payload json.RawMessage, 
 		message.Tags = []string{"white_check_mark"}
 	case "automation.notification":
 		message.Title = fallback(data.Title, automationID)
-		message.Body = compactBody(data.Body, "Open Werkt to inspect this automation run.")
+		message.Body = truncateBody(fallback(data.Body, "Open Werkt to inspect this automation run."), 1000)
 		message.URL = runURL(publicURL, fallback(data.RunID, subjectID))
 		// The stored payload is checked again: a link that does not pass is
 		// replaced by the run, never delivered as written.
@@ -97,10 +99,19 @@ func Render(eventType, automationID, subjectID string, payload json.RawMessage, 
 		message.Body = "The decision was recorded in Werkt."
 		message.URL = approvalURL(publicURL)
 		message.Tags = []string{"approval", "white_check_mark"}
-	case "run.failed":
-		message.Title = "Automation failed: " + automationID
-		message.Body = fmt.Sprintf("Run %s exhausted %d attempt(s). Open Werkt for redacted diagnostics.", fallback(data.RunID, subjectID), data.Attempts)
+	case "run.failed", "run.recovered":
 		message.URL = runURL(publicURL, fallback(data.RunID, subjectID))
+		message.URLTitle = "View run diagnostics"
+		if eventType == "run.recovered" {
+			message.Title = recoveryTitle(data.Reason, automationID)
+			message.Body = "Werkt confirmed a successful run."
+			if data.Failures > 0 {
+				message.Body = fmt.Sprintf("Two runs succeeded after %s.", countPhrase(data.Failures, "failed run"))
+			}
+			message.Tags = []string{"white_check_mark", "automation"}
+			break
+		}
+		message.Title, message.Body = failureCopy(data.Reason, automationID, data.Attempts)
 		message.Priority = "high"
 		message.Tags = []string{"warning", "automation"}
 	default:
@@ -153,9 +164,55 @@ func compactBody(value, fallback string) string {
 	if value == "" {
 		return fallback
 	}
-	const maximum = 500
-	if len([]rune(value)) <= maximum {
+	return truncateBody(value, 500)
+}
+
+func truncateBody(value string, maximum int) string {
+	runes := []rune(value)
+	if len(runes) <= maximum {
 		return value
 	}
-	return string([]rune(value)[:maximum-1]) + "…"
+	return string(runes[:maximum-1]) + "…"
+}
+
+func failureCopy(reason, automation string, attempts int) (string, string) {
+	switch reason {
+	case "runner_capacity":
+		return "Runner capacity exhausted: " + automation,
+			"The runner could not start this automation. Check available host memory and active VM commitments."
+	case "upstream_authentication":
+		return "Credential rejected: " + automation,
+			"The upstream service rejected the automation credential. Verify the configured secret and its access."
+	case "upstream_unavailable":
+		return "Dependency unavailable: " + automation,
+			"The automation could not complete its upstream request after " + countPhrase(attempts, "attempt") + ". Check the dependency and the run diagnostics."
+	case "run_timeout":
+		return "Run exceeded time limit: " + automation,
+			"The automation reached its execution deadline after " + countPhrase(attempts, "attempt") + ". Check where the work stalled."
+	default:
+		return "Run needs attention: " + automation,
+			"The automation stopped after " + countPhrase(attempts, "attempt") + ". Open the run to inspect its redacted error and logs."
+	}
+}
+
+func recoveryTitle(reason, automation string) string {
+	switch reason {
+	case "runner_capacity":
+		return "Runner available: " + automation
+	case "upstream_authentication":
+		return "Upstream access restored: " + automation
+	case "upstream_unavailable":
+		return "Dependency responding: " + automation
+	case "run_timeout":
+		return "Runs within time limit: " + automation
+	default:
+		return "Runs recovered: " + automation
+	}
+}
+
+func countPhrase(count int, singular string) string {
+	if count == 1 {
+		return "1 " + singular
+	}
+	return fmt.Sprintf("%d %ss", count, singular)
 }

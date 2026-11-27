@@ -93,3 +93,28 @@ func TestRenderRunFailureDoesNotExposeRuntimeError(t *testing.T) {
 		t.Fatalf("message = %#v", message)
 	}
 }
+
+func TestRunIncidentCopyAndDiagnosticLink(t *testing.T) {
+	for _, tc := range []struct {
+		reason, failure, recovery string
+	}{
+		{"runner_capacity", "Runner capacity exhausted", "Runner available"},
+		{"upstream_authentication", "Credential rejected", "Upstream access restored"},
+		{"upstream_unavailable", "Dependency unavailable", "Dependency responding"},
+		{"run_timeout", "Run exceeded time limit", "Runs within time limit"},
+		{"run_failed", "Run needs attention", "Runs recovered"},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			payload, _ := json.Marshal(map[string]any{"reason": tc.reason, "runId": "run_1", "attempts": 1, "failureCount": 2})
+			for _, event := range []struct{ eventType, title, priority string }{
+				{"run.failed", tc.failure, "high"}, {"run.recovered", tc.recovery, "default"},
+			} {
+				got, err := Render(event.eventType, "backup", "outbox-id", payload, "https://werkt.example", time.Now())
+				if err != nil || got.Title != event.title+": backup" || got.Priority != event.priority ||
+					got.URL != "https://werkt.example/app/?run=run_1&view=runs" || got.LinkLabel() != "View run diagnostics" {
+					t.Fatalf("render %s: %#v, %v", event.eventType, got, err)
+				}
+			}
+		})
+	}
+}

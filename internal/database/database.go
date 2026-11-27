@@ -953,6 +953,14 @@ func (s *Store) CompleteRun(ctx context.Context, run domain.RunnableRun, workerI
 		if err := insertAuditEvent(ctx, tx, "run.capacity_recovered", run.AutomationID, "run:"+run.ID, map[string]any{"runId": run.ID}); err != nil {
 			return err
 		}
+		if err := enqueueRecovery(ctx, tx, run.Run, "runner_capacity", 0); err != nil {
+			return err
+		}
+	}
+	if !control.SkipRecovery {
+		if err := recoverRunFailures(ctx, tx, run.Run); err != nil {
+			return err
+		}
 	}
 	return tx.Commit(ctx)
 }
@@ -998,7 +1006,7 @@ func (s *Store) FailRun(ctx context.Context, run domain.Run, workerID, logs stri
 	status := domain.RunFailed
 	availableAt := time.Now()
 	finishedAt := any(availableAt)
-	if run.Attempt < run.MaxAttempts {
+	if run.Attempt < run.MaxAttempts && !errors.Is(runErr, domain.ErrUpstreamAuthentication) {
 		status = domain.RunQueued
 		delay := retryDelay(run.Attempt)
 		if capacity {
@@ -1038,6 +1046,13 @@ func (s *Store) FailRun(ctx context.Context, run domain.Run, workerID, logs stri
 				return err
 			}
 			notify = opened.RowsAffected() == 1
+		} else {
+			reason := runFailureReason(runErr)
+			details["reason"] = reason
+			notify, err = recordRunFailure(ctx, tx, run, reason)
+			if err != nil {
+				return err
+			}
 		}
 		if notify {
 			if err := enqueueNotificationEvent(ctx, tx, "run.failed", run.AutomationID, run.ID, details); err != nil {

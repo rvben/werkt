@@ -22,6 +22,7 @@ var supportedEvents = map[string]bool{
 	"approval.expiring":       true,
 	"approval.resolved":       true,
 	"run.failed":              true,
+	"run.recovered":           true,
 }
 
 type Config struct {
@@ -260,6 +261,9 @@ func (c Config) DestinationsFor(eventType, automationID string) []Destination {
 				result = append(result, byID[id])
 			}
 		}
+	}
+	if len(result) == 0 && eventType == "run.recovered" {
+		return c.DestinationsFor("run.failed", automationID)
 	}
 	return result
 }

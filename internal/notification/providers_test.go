@@ -224,3 +224,33 @@ func TestSenderClassifiesProviderFailures(t *testing.T) {
 		}
 	}
 }
+
+func TestPushoverKeepsAssignmentAlertLinesAndAction(t *testing.T) {
+	body := "Check the worker's connection.\n" + strings.Repeat("Status details. ", 40) + "\nSee the latest check in the inbox."
+	payload, err := json.Marshal(map[string]string{
+		"title":    "Assignment worker needs attention",
+		"body":     body,
+		"url":      "https://assignments.example/?view=updates",
+		"urlTitle": "Open assignment updates",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	message, err := Render("automation.notification", "assignment-test", "example", payload, "https://werkt.example", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, err := pushoverRequest(context.Background(), Destination{AppTokenSecret: "notify/app", UserKeySecret: "notify/user"}, message,
+		map[string]string{"notify/app": "app-test", "notify/user": "user-test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := request.ParseForm(); err != nil {
+		t.Fatal(err)
+	}
+	form := request.PostForm
+	if form.Get("title") != "Assignment worker needs attention" || form.Get("message") != body ||
+		form.Get("url") != "https://assignments.example/?view=updates" || form.Get("url_title") != "Open assignment updates" {
+		t.Fatalf("unexpected Pushover form: %v", form)
+	}
+}

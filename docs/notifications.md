@@ -13,7 +13,8 @@ Supported events:
 - `approval.requested`
 - `approval.expiring`
 - `approval.resolved`
-- `run.failed`
+- `run.failed` (first terminal failure in an open incident)
+- `run.recovered` (a closed incident, delivered to the failure destinations unless a recovery route matches)
 
 Supported providers are ntfy, Telegram Bot API, Pushbullet, Pushover, and a
 signed generic webhook. Delivery is at least once: every destination receives a
@@ -22,6 +23,18 @@ stable delivery ID, retries use exponential backoff, ntfy receives that ID as
 `X-Werkt-Delivery`.
 Providers without a deduplication primitive can occasionally show a duplicate
 if Werkt loses its database lease after the provider accepted a request.
+
+## Run incidents
+
+Werkt groups terminal failures by automation, trigger, and reason. It sends
+one opening notification, retains each run in the run history, and closes the
+incident after two successful runs started after its latest failure. An automation
+can set `skipRecovery: true` in its run control when a successful run did not
+exercise the dependency. Runner capacity incidents cover all triggers of one automation and close on its next
+successful run. Recovery messages use normal priority.
+
+The notification links to the run and uses a fixed description of the failure
+category. Runtime errors and logs stay in the run's diagnostics.
 
 ## Configuration
 
@@ -70,7 +83,7 @@ values.
       "destinations": ["operator-phone", "operator-chat"]
     },
     {
-      "events": ["run.failed"],
+      "events": ["run.failed", "run.recovered"],
       "automations": ["backup", "certificate-renewal"],
       "destinations": ["incident-router"]
     }
@@ -111,9 +124,10 @@ Automations request `automation.notification` through the language-neutral run
 control contract or the Python SDK's `context.notify()`. Each message has an
 idempotency key scoped to the run, a title, a body, and `low`, `default`, or
 `high` priority. Werkt validates and commits at most eight messages with the
-successful run, attaches the run URL, and handles routing and delivery. An
-automation cannot select a provider, destination, credential, or arbitrary
-link. Automation authors must still avoid including secrets or sensitive input
+successful run and handles routing and delivery. Messages open the run by
+default. An automation can supply a validated HTTPS link and action label for
+the affected record. Providers, destinations, and credentials remain under
+operator control. Automation authors must still avoid including secrets or sensitive input
 in message text.
 
 After configuring a route for `notification.test`, exercise the complete

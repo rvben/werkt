@@ -6,7 +6,12 @@ import (
 	"time"
 )
 
-var ErrRunnerCapacity = errors.New("runner capacity unavailable")
+var (
+	ErrRunnerCapacity         = errors.New("runner capacity unavailable")
+	ErrUpstreamAuthentication = errors.New("upstream authentication rejected")
+	ErrUpstreamUnavailable    = errors.New("upstream temporarily unavailable")
+	ErrRunTimeout             = errors.New("automation execution timed out")
+)
 
 const (
 	RunQueued    = "queued"
@@ -161,10 +166,11 @@ func (c DeploymentCheck) TimeoutDuration() time.Duration {
 }
 
 type Execution struct {
-	Timeout     string      `yaml:"timeout,omitempty" json:"timeout,omitempty"`
-	Retries     int         `yaml:"retries,omitempty" json:"retries,omitempty"`
-	Concurrency string      `yaml:"concurrency,omitempty" json:"concurrency,omitempty"`
-	State       StatePolicy `yaml:"state,omitempty" json:"state,omitempty"`
+	DependencyExitCodes bool        `yaml:"dependencyExitCodes,omitempty" json:"dependencyExitCodes,omitempty"`
+	Timeout             string      `yaml:"timeout,omitempty" json:"timeout,omitempty"`
+	Retries             int         `yaml:"retries,omitempty" json:"retries,omitempty"`
+	Concurrency         string      `yaml:"concurrency,omitempty" json:"concurrency,omitempty"`
+	State               StatePolicy `yaml:"state,omitempty" json:"state,omitempty"`
 }
 
 // StatePolicy enables a bounded JSON object that is snapshotted before an
@@ -240,6 +246,7 @@ type RunEvent struct {
 // RunControl is a bounded, language-neutral request for Werkt to continue an
 // automation after the current attempt and its state commit succeed.
 type RunControl struct {
+	SkipRecovery  bool                  `json:"skipRecovery,omitempty"`
 	Defer         *DeferredRunRequest   `json:"defer,omitempty"`
 	Approval      *ApprovalRequest      `json:"approval,omitempty"`
 	Notifications []NotificationRequest `json:"notifications,omitempty"`

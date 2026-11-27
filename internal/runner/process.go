@@ -200,6 +200,12 @@ func (r *ProcessRunner) Execute(parent context.Context, run domain.RunnableRun) 
 		return Result{Logs: logs}, attemptEnded(ctx, run.Manifest.Execution.TimeoutDuration())
 	}
 	if commandErr != nil {
+		var exitError *exec.ExitError
+		if errors.As(commandErr, &exitError) {
+			if reason := automationExitReason(run.Manifest.Execution, exitError.ExitCode()); reason != nil {
+				return Result{Logs: logs}, fmt.Errorf("automation process exited with code %d: %w", exitError.ExitCode(), reason)
+			}
+		}
 		return Result{Logs: logs}, fmt.Errorf("automation process failed: %w", redactor.Error(commandErr))
 	}
 

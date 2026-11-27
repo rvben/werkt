@@ -37,6 +37,22 @@ func TestConfigRoutesFanOutOnceAndRespectAutomationScope(t *testing.T) {
 	}
 }
 
+func TestRecoveryUsesFailureRouteUnlessAnExplicitRouteMatches(t *testing.T) {
+	config := Config{
+		Destinations: []Destination{{ID: "failure"}, {ID: "recovery"}},
+		Routes: []Route{
+			{Events: []string{"run.failed"}, Automations: []string{"inbox", "labels"}, Destinations: []string{"failure"}},
+			{Events: []string{"run.recovered"}, Automations: []string{"inbox"}, Destinations: []string{"recovery"}},
+		},
+	}
+	for automation, want := range map[string]string{"inbox": "recovery", "labels": "failure", "other": ""} {
+		got := config.DestinationsFor("run.recovered", automation)
+		if (want == "" && len(got) != 0) || (want != "" && (len(got) != 1 || got[0].ID != want)) {
+			t.Fatalf("routes for %s = %#v, want %q", automation, got, want)
+		}
+	}
+}
+
 func TestConfigRejectsUnsafeOrAmbiguousDestinations(t *testing.T) {
 	credentialURL := (&url.URL{Scheme: "https", Host: "example.test", Path: "/hook", User: url.UserPassword("fixture-user", "fixture-password")}).String()
 	for name, destination := range map[string]Destination{
