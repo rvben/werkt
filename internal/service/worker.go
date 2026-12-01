@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/rvben/werkt/internal/database"
+	"github.com/rvben/werkt/internal/domain"
 	"github.com/rvben/werkt/internal/runner"
 )
 
@@ -61,7 +62,8 @@ func (w *Worker) runOnce(ctx context.Context) error {
 	// An attempt counts as interrupted only when its error comes from the
 	// shutdown's cancellation. One that failed on its own is recorded as a
 	// failure even if shutdown began while it was reporting it.
-	interrupted := ctx.Err() != nil && errors.Is(executeErr, context.Canceled)
+	capacityDenied := errors.Is(executeErr, domain.ErrRunnerCapacity)
+	interrupted := ctx.Err() != nil && errors.Is(executeErr, context.Canceled) && !capacityDenied
 	cancelExecution(nil)
 	<-renewalDone
 	if cause := context.Cause(executionContext); cause != nil && !errors.Is(cause, context.Canceled) {
@@ -80,7 +82,11 @@ func (w *Worker) runOnce(ctx context.Context) error {
 		if err := w.store.FailRun(outcomeContext, run.Run, w.id, result.Logs, executeErr); err != nil {
 			return err
 		}
-		slog.Warn("run failed", "run", run.ID, "automation", run.AutomationID, "error", executeErr)
+		message := "run failed"
+		if capacityDenied {
+			message = "runner denied capacity"
+		}
+		slog.Warn(message, "run", run.ID, "automation", run.AutomationID, "error", executeErr)
 		return nil
 	}
 	if err := w.store.CompleteRun(outcomeContext, *run, w.id, result.Logs, result.Output, result.State, result.Control); err != nil {

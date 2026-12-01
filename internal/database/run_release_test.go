@@ -123,6 +123,85 @@ func TestFailedRunUsesDatabaseTransactionTime(t *testing.T) {
 	}
 }
 
+func TestRunnerCapacityPreservesOnlyAttempt(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	fixture := newRunFixture(t, ctx, 1)
+	const worker = "capacity-no-retries"
+	acquire := func() *domain.RunnableRun {
+		t.Helper()
+		run, err := fixture.store.AcquireRun(ctx, worker, time.Minute)
+		if err != nil || run == nil || run.Attempt != 1 || run.MaxAttempts != 1 {
+			t.Fatalf("acquire run=%#v err=%v, want the first and only attempt", run, err)
+		}
+		return run
+	}
+	refuse := func(run *domain.RunnableRun) {
+		t.Helper()
+		if err := fixture.store.FailRun(ctx, run.Run, worker, "", domain.ErrRunnerCapacity); err != nil {
+			t.Fatal(err)
+		}
+		row := fixture.row(t, ctx)
+		if row.status != domain.RunQueued || row.attempt != 0 || row.owner != nil || row.expiresAt != nil {
+			t.Fatalf("refused run = %+v, want queued with its attempt and lease released", row)
+		}
+	}
+	makeDue := func() {
+		t.Helper()
+		if _, err := fixture.admin.Exec(ctx, `UPDATE runs SET available_at = now() WHERE id = $1`, fixture.runID); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	run := acquire()
+	if err := fixture.store.FailRun(ctx, run.Run, "wrong-worker", "", domain.ErrRunnerCapacity); !errors.Is(err, database.ErrRunLeaseLost) {
+		t.Fatalf("failure from non-owner = %v, want lease lost", err)
+	}
+	refuse(run)
+	var deadline time.Time
+	var delaySeconds float64
+	var startedAt *time.Time
+	if err := fixture.admin.QueryRow(ctx, `
+		SELECT capacity_deadline, extract(epoch from available_at - (capacity_deadline - interval '30 minutes')), started_at
+		FROM runs WHERE id = $1`, fixture.runID).Scan(&deadline, &delaySeconds, &startedAt); err != nil {
+		t.Fatal(err)
+	}
+	if delaySeconds < 120 || delaySeconds > 150 || startedAt != nil {
+		t.Fatalf("scheduled delay=%gs started=%v, want 120 to 150 seconds and no start time", delaySeconds, startedAt)
+	}
+	if run, err := fixture.store.AcquireRun(ctx, worker, time.Minute); err != nil || run != nil {
+		t.Fatalf("acquired deferred run early: run=%#v err=%v", run, err)
+	}
+
+	makeDue()
+	refuse(acquire())
+	var nextDeadline time.Time
+	if err := fixture.admin.QueryRow(ctx, `SELECT capacity_deadline FROM runs WHERE id = $1`, fixture.runID).Scan(&nextDeadline); err != nil {
+		t.Fatal(err)
+	}
+	if !nextDeadline.Equal(deadline) {
+		t.Fatalf("capacity deadline changed from %s to %s", deadline, nextDeadline)
+	}
+
+	if _, err := fixture.admin.Exec(ctx, `UPDATE runs SET available_at = now(), capacity_deadline = now() + interval '30 seconds' WHERE id = $1`, fixture.runID); err != nil {
+		t.Fatal(err)
+	}
+	refuse(acquire())
+	var clamped bool
+	if err := fixture.admin.QueryRow(ctx, `SELECT available_at = capacity_deadline FROM runs WHERE id = $1`, fixture.runID).Scan(&clamped); err != nil || !clamped {
+		t.Fatalf("retry was not scheduled at capacity deadline: clamped=%v err=%v", clamped, err)
+	}
+
+	makeDue()
+	run = acquire()
+	if err := fixture.store.CompleteRun(ctx, *run, worker, "", nil, nil, domain.RunControl{}); err != nil {
+		t.Fatal(err)
+	}
+	if row := fixture.row(t, ctx); row.status != domain.RunSucceeded || row.attempt != 1 {
+		t.Fatalf("completed run = %+v, want success on the first attempt", row)
+	}
+}
+
 func TestRunnerCapacityDefersAndAlertsUntilSuccessfulRun(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -159,6 +238,13 @@ func TestRunnerCapacityDefersAndAlertsUntilSuccessfulRun(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	expireCapacity := func() {
+		t.Helper()
+		if _, err := fixture.admin.Exec(ctx, `UPDATE runs SET available_at = now(), capacity_deadline = now() - interval '1 second' WHERE id = $1`, fixture.runID); err != nil {
+			t.Fatal(err)
+		}
+		fail(acquire(), domain.ErrRunnerCapacity)
+	}
 	assertEvents := func(capacity, other, recovered int) {
 		t.Helper()
 		var gotCapacity, gotOther, gotRecovered int
@@ -175,19 +261,31 @@ func TestRunnerCapacityDefersAndAlertsUntilSuccessfulRun(t *testing.T) {
 	}
 
 	fail(run, domain.ErrRunnerCapacity)
-	if row := fixture.row(t, ctx); row.status != domain.RunQueued || row.availableIn < 115*time.Second || row.availableIn > 2*time.Minute {
-		t.Fatalf("first refused run = %+v, want queued for two minutes", row)
-	}
 	assertEvents(0, 0, 0)
-	makeDue()
-	fail(acquire(), domain.ErrRunnerCapacity)
-	assertEvents(1, 0, 0)
-	fail(enqueue("ongoing"), domain.ErrRunnerCapacity)
-	makeDue()
-	fail(acquire(), domain.ErrRunnerCapacity)
+	expireCapacity()
+	if row := fixture.row(t, ctx); row.status != domain.RunFailed || row.attempt != 0 {
+		t.Fatalf("expired run = %+v, want failure with no executed attempts", row)
+	}
+	var attempts int
+	if err := fixture.admin.QueryRow(ctx, `SELECT (payload->>'attempts')::integer FROM notification_events
+		WHERE event_type = 'run.failed' AND payload->>'runId' = $1`, fixture.runID).Scan(&attempts); err != nil || attempts != 0 {
+		t.Fatalf("capacity alert attempts=%d err=%v, want zero attempts", attempts, err)
+	}
 	assertEvents(1, 0, 0)
 
 	other := errors.New("unrelated error")
+	fail(enqueue("ongoing"), other)
+	makeDue()
+	fail(acquire(), domain.ErrRunnerCapacity)
+	if row := fixture.row(t, ctx); row.status != domain.RunQueued || row.attempt != 1 {
+		t.Fatalf("capacity denial after execution failure = %+v, want queued with one attempt spent", row)
+	}
+	expireCapacity()
+	if row := fixture.row(t, ctx); row.status != domain.RunFailed || row.attempt != 1 {
+		t.Fatalf("expired run after execution failure = %+v, want failure with one attempt spent", row)
+	}
+	assertEvents(1, 0, 0)
+
 	fail(enqueue("unrelated"), other)
 	if row := fixture.row(t, ctx); row.status != domain.RunQueued || row.availableIn > time.Second {
 		t.Fatalf("regular failure = %+v, want existing one-second retry", row)
@@ -202,8 +300,7 @@ func TestRunnerCapacityDefersAndAlertsUntilSuccessfulRun(t *testing.T) {
 	}
 	assertEvents(1, 1, 1)
 	fail(enqueue("new-incident"), domain.ErrRunnerCapacity)
-	makeDue()
-	fail(acquire(), domain.ErrRunnerCapacity)
+	expireCapacity()
 	assertEvents(2, 1, 1)
 }
 
@@ -409,5 +506,20 @@ func TestWorkerFailsARunWhoseOwnFailureCoincidesWithShutdown(t *testing.T) {
 	row := fixture.row(t, ctx)
 	if row.status != string(domain.RunFailed) || row.owner != nil || row.errorText != failure.Error() || row.logs != "failed on its own" {
 		t.Fatalf("row after shutdown = %+v, want the attempt's own failure recorded, not released as an interruption", row)
+	}
+}
+
+func TestWorkerDefersCapacityDenialThatCoincidesWithShutdown(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	fixture := newRunFixture(t, ctx, 1)
+
+	failure := errors.Join(domain.ErrRunnerCapacity, context.Canceled)
+	runWorkerUntilShutdown(t, fixture, &shutdownExecutor{started: make(chan struct{}), failure: failure})
+
+	row := fixture.row(t, ctx)
+	if row.status != domain.RunQueued || row.attempt != 0 || row.owner != nil || row.availableIn <= 0 ||
+		!strings.Contains(row.errorText, domain.ErrRunnerCapacity.Error()) {
+		t.Fatalf("row after shutdown = %+v, want the capacity refusal deferred with no attempt spent", row)
 	}
 }

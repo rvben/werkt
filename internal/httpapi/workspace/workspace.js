@@ -1495,7 +1495,10 @@
   function renderRunFailure(run) {
     if (run.status !== "failed") return "";
     const error = run.error || "Werkt recorded a failed terminal state without an error message.";
-    return `<section class="run-failure" aria-labelledby="run-failure-title"><h3 id="run-failure-title">Run failed on attempt ${escapeHTML(run.attempt)} of ${escapeHTML(run.maxAttempts)}</h3><p>${escapeHTML(error)}</p><div class="run-failure-actions"><button class="button button-primary" type="button" data-diagnosis-tab-action="logs" aria-keyshortcuts="L">Open logs</button><button class="button button-quiet" type="button" data-copy-diagnostic>${icon("copy")}Copy diagnostic bundle</button><button class="button button-quiet" type="button" data-queue-diagnostic="${escapeHTML(run.automationId)}">${icon("play")}Queue diagnostic run</button><button class="section-link" type="button" data-open-help="help-recovery">Recovery guide</button></div></section>`;
+    const title = run.attempt === 0
+      ? "Run failed before execution"
+      : `Run failed after ${run.attempt} of ${run.maxAttempts} attempts`;
+    return `<section class="run-failure" aria-labelledby="run-failure-title"><h3 id="run-failure-title">${escapeHTML(title)}</h3><p>${escapeHTML(error)}</p><div class="run-failure-actions"><button class="button button-primary" type="button" data-diagnosis-tab-action="logs" aria-keyshortcuts="L">Open logs</button><button class="button button-quiet" type="button" data-copy-diagnostic>${icon("copy")}Copy diagnostic bundle</button><button class="button button-quiet" type="button" data-queue-diagnostic="${escapeHTML(run.automationId)}">${icon("play")}Queue diagnostic run</button><button class="section-link" type="button" data-open-help="help-recovery">Recovery guide</button></div></section>`;
   }
 
   function diagnosticBundle(run) {

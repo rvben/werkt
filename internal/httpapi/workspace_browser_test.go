@@ -149,7 +149,7 @@ func TestWorkspaceBrowserFlowEdgeCases(t *testing.T) {
 			if err := json.Unmarshal([]byte(html.UnescapeString(string(match[1]))), &results); err != nil {
 				t.Fatal(err)
 			}
-			for _, key := range []string{"longOverview", "manySources", "portsAligned", "historicalSource", "missingEvidence", "longDiagnosis", "manualDefinition"} {
+			for _, key := range []string{"longOverview", "manySources", "portsAligned", "historicalSource", "missingEvidence", "longDiagnosis", "failureBeforeExecution", "manualDefinition"} {
 				if results[key] != true {
 					t.Errorf("%s failed: %#v", key, results)
 				}
@@ -196,9 +196,11 @@ func workspaceEdgeBrowserFixture(response http.ResponseWriter, request *http.Req
 					}
 					if item["id"] == "run_test" {
 						item["revisionId"] = "rev_retired_" + strings.Repeat("0123456789abcdef", 4)
+						item["attempt"] = 0
+						delete(item, "startedAt")
 						delete(item, "logs")
 						delete(item, "result")
-						item["error"] = "Provider rejected request: " + strings.Repeat("unbroken-upstream-error-context-", 12)
+						item["error"] = "capacity wait expired: " + strings.Repeat("unbroken-capacity-diagnostic-context-", 12)
 					}
 					for _, child := range item {
 						amend(child)
@@ -544,7 +546,8 @@ const workspaceEdgeBrowserDriver = `
       document.querySelector('[data-flow-focus="diagnosis"]').click();
       await waitFor(() => document.querySelector('.run-failure'));
       await waitFor(() => document.querySelector('.diagnosis-body').clientWidth > 250);
-      results.longDiagnosis = fits('.run-failure, .diagnosis-body') && document.querySelector('.run-failure').textContent.includes('unbroken-upstream');
+      results.longDiagnosis = fits('.run-failure, .diagnosis-body') && document.querySelector('.run-failure').textContent.includes('unbroken-capacity');
+      results.failureBeforeExecution = document.querySelector('#run-failure-title').textContent === 'Run failed before execution';
       if(!results.longDiagnosis) results.diagnosisOverflow=[...document.querySelectorAll('.run-failure, .diagnosis-body, .run-failure-actions .button')].map(e=>({class:e.className,width:e.clientWidth,scroll:e.scrollWidth}));
       document.querySelector('[data-close-diagnosis]').click();
       const originalFetch=window.fetch;

@@ -1006,31 +1006,35 @@ func validStateObject(value json.RawMessage) bool {
 
 func (s *Store) FailRun(ctx context.Context, run domain.Run, workerID, logs string, runErr error) error {
 	capacity := errors.Is(runErr, domain.ErrRunnerCapacity)
-	status := domain.RunFailed
-	var delay time.Duration
-	if run.Attempt < run.MaxAttempts && !errors.Is(runErr, domain.ErrUpstreamAuthentication) {
-		status = domain.RunQueued
-		delay = retryDelay(run.Attempt)
-		if capacity {
-			delay = min((2*time.Minute)*time.Duration(1<<min(max(run.Attempt-1, 0), 3)), 10*time.Minute)
-		}
-	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
-	command, err := tx.Exec(ctx, `
-		UPDATE runs SET status = $2, logs = $3, error = $4, available_at = now() + $5::interval,
-			finished_at = CASE WHEN $2 = 'failed' THEN now() END,
-			lease_owner = NULL, lease_expires_at = NULL
-		WHERE id = $1 AND status = 'running' AND lease_owner = $6`,
-		run.ID, status, logs, runErr.Error(), delay.String(), workerID)
-	if err != nil {
-		return err
-	}
-	if command.RowsAffected() != 1 {
-		return ErrRunLeaseLost
+	status := domain.RunFailed
+	if capacity {
+		status, run.Attempt, err = recordRunCapacityDenial(ctx, tx, run.ID, workerID, logs, runErr.Error())
+		if err != nil {
+			return err
+		}
+	} else {
+		var delay time.Duration
+		if run.Attempt < run.MaxAttempts && !errors.Is(runErr, domain.ErrUpstreamAuthentication) {
+			status = domain.RunQueued
+			delay = retryDelay(run.Attempt)
+		}
+		command, err := tx.Exec(ctx, `
+			UPDATE runs SET status = $2, logs = $3, error = $4, available_at = now() + $5::interval,
+				finished_at = CASE WHEN $2 = 'failed' THEN now() END,
+				lease_owner = NULL, lease_expires_at = NULL
+			WHERE id = $1 AND status = 'running' AND lease_owner = $6`,
+			run.ID, status, logs, runErr.Error(), delay.String(), workerID)
+		if err != nil {
+			return err
+		}
+		if command.RowsAffected() != 1 {
+			return ErrRunLeaseLost
+		}
 	}
 	if status == domain.RunFailed {
 		details := map[string]any{
