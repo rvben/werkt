@@ -21,7 +21,7 @@ while IFS= read -r match; do
       failed=true
     fi
   fi
-done < <(rg --no-heading --line-number 'uses:[[:space:]]*[^[:space:]#]+' "$workflows")
+done < <(grep -Ern 'uses:[[:space:]]*[^[:space:]#]+' "$workflows")
 
 while IFS= read -r file; do
   relative=${file#"$repo"/}
@@ -29,15 +29,15 @@ while IFS= read -r file; do
     echo "workflow-security: self-hosted or staging runner referenced by $relative" >&2
     failed=true
   fi
-done < <(rg --files-with-matches 'self-hosted|staging-control' "$workflows")
+done < <(grep -Erl 'self-hosted|staging-control' "$workflows")
 
-if ! rg --quiet '^[[:space:]]+runs-on:[[:space:]]+staging-control[[:space:]]*$' "$staging_workflow" ||
-   rg --quiet '^[[:space:]]+runs-on:.*(self-hosted|\[.*staging-control)' "$staging_workflow"; then
+if ! grep -Eq '^[[:space:]]+runs-on:[[:space:]]+staging-control[[:space:]]*$' "$staging_workflow" ||
+   grep -Eq '^[[:space:]]+runs-on:.*(self-hosted|\[.*staging-control)' "$staging_workflow"; then
   echo "workflow-security: staging deploy must target only the staging-control runner label" >&2
   failed=true
 fi
 
-if rg --quiet 'pull_request_target' "$workflows"; then
+if grep -rq 'pull_request_target' "$workflows"; then
   echo "workflow-security: pull_request_target is forbidden in this public repository" >&2
   failed=true
 fi
