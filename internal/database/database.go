@@ -752,7 +752,7 @@ func (s *Store) AcquireRun(ctx context.Context, workerID string, leaseDuration t
 	var manifestJSON, eventJSON, stateJSON, provenanceJSON []byte
 	err := s.pool.QueryRow(ctx, `
 		WITH candidate AS (
-			SELECT r.id
+			SELECT r.id, r.automation_id
 			FROM runs r
 			WHERE (
 				(r.status = 'queued' AND r.available_at <= now())
@@ -775,19 +775,21 @@ func (s *Store) AcquireRun(ctx context.Context, workerID string, leaseDuration t
 			UPDATE runs r
 			SET status = 'running', attempt = attempt + 1, lease_owner = $1,
 				lease_expires_at = now() + $2::interval,
-				started_at = COALESCE(started_at, now()), error = ''
+				started_at = COALESCE(started_at, now()), error = '',
+				replay_state = CASE WHEN r.automation_id = $3 THEN COALESCE(snapshot.value, '{}'::jsonb) END,
+				replay_state_version = CASE WHEN r.automation_id = $3 THEN COALESCE(snapshot.version, 0) END
 			FROM candidate
+			LEFT JOIN automation_state snapshot ON snapshot.automation_id = candidate.automation_id
 			WHERE r.id = candidate.id
-			RETURNING r.*
+			RETURNING r.*, snapshot.value AS assigned_state, snapshot.version AS assigned_state_version
 		)
 		SELECT c.id, c.automation_id, c.revision_id, c.event_id, c.status,
 			c.attempt, c.max_attempts, c.created_at, c.started_at, c.finished_at,
 			c.error, c.result, rev.artifact_path, rev.provenance, rev.manifest, e.envelope,
-			COALESCE(state.value, '{}'::jsonb), COALESCE(state.version, 0)
+			COALESCE(c.assigned_state, '{}'::jsonb), COALESCE(c.assigned_state_version, 0)
 		FROM claimed c
 		JOIN revisions rev ON rev.id = c.revision_id
-		JOIN events e ON e.id = c.event_id
-		LEFT JOIN automation_state state ON state.automation_id = c.automation_id`, workerID, leaseDuration.String()).Scan(
+		JOIN events e ON e.id = c.event_id`, workerID, leaseDuration.String(), ReplayAutomationID).Scan(
 		&run.ID, &run.AutomationID, &run.RevisionID, &run.EventID, &run.Status,
 		&run.Attempt, &run.MaxAttempts, &run.CreatedAt, &run.StartedAt, &run.FinishedAt,
 		&run.Error, &run.Result, &run.ArtifactPath, &provenanceJSON, &manifestJSON, &eventJSON,
@@ -838,7 +840,8 @@ func (s *Store) CompleteRun(ctx context.Context, run domain.RunnableRun, workerI
 	defer tx.Rollback(ctx) //nolint:errcheck
 	command, err := tx.Exec(ctx, `
 		UPDATE runs SET status = 'succeeded', logs = $2, result = $3, error = '',
-			finished_at = now(), lease_owner = NULL, lease_expires_at = NULL
+			finished_at = now(), lease_owner = NULL, lease_expires_at = NULL,
+			replay_state = NULL, replay_state_version = NULL
 		WHERE id = $1 AND status = 'running' AND lease_owner = $4`,
 		run.ID, logs, nullableJSON(result), workerID)
 	if err != nil {
@@ -1004,16 +1007,13 @@ func validStateObject(value json.RawMessage) bool {
 func (s *Store) FailRun(ctx context.Context, run domain.Run, workerID, logs string, runErr error) error {
 	capacity := errors.Is(runErr, domain.ErrRunnerCapacity)
 	status := domain.RunFailed
-	availableAt := time.Now()
-	finishedAt := any(availableAt)
+	var delay time.Duration
 	if run.Attempt < run.MaxAttempts && !errors.Is(runErr, domain.ErrUpstreamAuthentication) {
 		status = domain.RunQueued
-		delay := retryDelay(run.Attempt)
+		delay = retryDelay(run.Attempt)
 		if capacity {
 			delay = min((2*time.Minute)*time.Duration(1<<min(max(run.Attempt-1, 0), 3)), 10*time.Minute)
 		}
-		availableAt = availableAt.Add(delay)
-		finishedAt = nil
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -1021,10 +1021,11 @@ func (s *Store) FailRun(ctx context.Context, run domain.Run, workerID, logs stri
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 	command, err := tx.Exec(ctx, `
-		UPDATE runs SET status = $2, logs = $3, error = $4, available_at = $5,
-			finished_at = $6, lease_owner = NULL, lease_expires_at = NULL
-		WHERE id = $1 AND status = 'running' AND lease_owner = $7`,
-		run.ID, status, logs, runErr.Error(), availableAt, finishedAt, workerID)
+		UPDATE runs SET status = $2, logs = $3, error = $4, available_at = now() + $5::interval,
+			finished_at = CASE WHEN $2 = 'failed' THEN now() END,
+			lease_owner = NULL, lease_expires_at = NULL
+		WHERE id = $1 AND status = 'running' AND lease_owner = $6`,
+		run.ID, status, logs, runErr.Error(), delay.String(), workerID)
 	if err != nil {
 		return err
 	}

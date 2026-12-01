@@ -857,6 +857,11 @@ func attemptVMName(runID string, attempt int) string {
 	return "werkt-" + attemptIdentity(runID, attempt)
 }
 
+// NormalizeRunLogPaths replaces the attempt-specific working directory in a diagnostic.
+func NormalizeRunLogPaths(logs, runID string, attempt int) string {
+	return strings.ReplaceAll(logs, "/tmp/"+attemptVMName(runID, attempt)+"/", "<workspace>/")
+}
+
 func vmPath(name string) string {
 	return "/v1/vms/" + url.PathEscape(name)
 }

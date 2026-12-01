@@ -67,6 +67,9 @@ func run(arguments []string) error {
 	case "automations":
 		return listAutomations(arguments[1:])
 	case "runs":
+		if len(arguments) > 1 && arguments[1] == "replay" {
+			return replayRun(arguments[2:])
+		}
 		return listRuns(arguments[1:])
 	case "version":
 		fmt.Println(version())
@@ -828,6 +831,7 @@ func usage() {
   %s serve [-workers N]
   %s automations
   %s runs [-limit N]
+  %s runs replay RUN_ID
   %s version
-`, executable, executable, executable, executable, executable, executable, executable, executable, executable, executable, executable, executable, executable)
+`, executable, executable, executable, executable, executable, executable, executable, executable, executable, executable, executable, executable, executable, executable)
 }

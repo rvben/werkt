@@ -98,6 +98,31 @@ func (f runFixture) row(t *testing.T, ctx context.Context) leaseRow {
 	return row
 }
 
+func TestFailedRunUsesDatabaseTransactionTime(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	fixture := newRunFixture(t, ctx, 1)
+	const worker = "clock-test"
+	run, err := fixture.store.AcquireRun(ctx, worker, time.Minute)
+	if err != nil || run == nil {
+		t.Fatalf("acquire run=%#v err=%v", run, err)
+	}
+	if err := fixture.store.FailRun(ctx, run.Run, worker, "", errors.New("terminal failure")); err != nil {
+		t.Fatal(err)
+	}
+	var finishedAt, availableAt, auditedAt time.Time
+	if err := fixture.admin.QueryRow(ctx, `
+		SELECT r.finished_at, r.available_at, a.created_at
+		FROM runs r
+		JOIN audit_events a ON a.actor = 'run:' || r.id AND a.action = 'run.failed'
+		WHERE r.id = $1 AND r.status = 'failed'`, run.ID).Scan(&finishedAt, &availableAt, &auditedAt); err != nil {
+		t.Fatal(err)
+	}
+	if !finishedAt.Equal(auditedAt) || !availableAt.Equal(auditedAt) {
+		t.Fatalf("finished=%s available=%s audited=%s, want the same transaction timestamp", finishedAt, availableAt, auditedAt)
+	}
+}
+
 func TestRunnerCapacityDefersAndAlertsUntilSuccessfulRun(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

@@ -116,6 +116,26 @@ go run ./cmd/werkt runs
 curl http://localhost:8080/api/v1/runs
 ```
 
+### Replay a failed run
+
+From a Werkt operator host with access to the database, artifact directory,
+signing key, and Husker:
+
+```bash
+WERKT_EXECUTOR=husker werkt runs replay RUN_ID
+```
+
+The command supports failed `state-limit-smoke` runs whose attempt state was
+recorded. It loads the original event, state, and signed revision, then runs
+them in a fresh offline VM. The JSON result includes the replay logs and
+`matched`. The command exits successfully when the original error and logs
+match, ignoring the VM-specific paths.
+
+Replay leaves the failed run and live automation state intact. It requires the
+migration to have been applied by the control plane and the original artifact
+to remain available. Runs that failed before snapshot capture are unavailable
+for replay.
+
 ## Install a release
 
 Werkt publishes static Linux and macOS archives for AMD64 and ARM64. Download
