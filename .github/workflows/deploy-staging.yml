@@ -68,7 +68,7 @@ jobs:
 
   deploy:
     needs: build
-    runs-on: [self-hosted, linux, x64, staging-control]
+    runs-on: staging-control
     environment:
       name: staging
       url: ${{ vars.WERKT_STAGING_URL }}
@@ -89,7 +89,7 @@ jobs:
           sudo /usr/local/sbin/install-werkt-release "$PWD/release/werkt" "$commit"
       - name: Smoke test protected staging
         env:
-          WERKT_STAGING_URL: ${{ vars.WERKT_STAGING_URL }}
+          WERKT_STAGING_URL: http://127.0.0.1:8080
         run: |
           export WERKT_EXPECTED_COMMIT
           WERKT_EXPECTED_COMMIT=$(tr -d '\n' < release/commit)

@@ -49,4 +49,4 @@ if [[ $unauthorized_status != 401 ]]; then
   exit 1
 fi
 
-echo "remote staging boundary checks passed"
+echo "staging HTTP smoke checks passed"

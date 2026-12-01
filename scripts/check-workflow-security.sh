@@ -3,6 +3,7 @@ set -euo pipefail
 
 repo=${1:-$(git rev-parse --show-toplevel)}
 workflows=$repo/.github/workflows
+staging_workflow=$workflows/deploy-staging.yml
 failed=false
 
 while IFS= read -r match; do
@@ -25,10 +26,16 @@ done < <(rg --no-heading --line-number 'uses:[[:space:]]*[^[:space:]#]+' "$workf
 while IFS= read -r file; do
   relative=${file#"$repo"/}
   if [[ $relative != .github/workflows/deploy-staging.yml ]]; then
-    echo "workflow-security: self-hosted runner referenced by $relative" >&2
+    echo "workflow-security: self-hosted or staging runner referenced by $relative" >&2
     failed=true
   fi
-done < <(rg --files-with-matches 'self-hosted' "$workflows")
+done < <(rg --files-with-matches 'self-hosted|staging-control' "$workflows")
+
+if ! rg --quiet '^[[:space:]]+runs-on:[[:space:]]+staging-control[[:space:]]*$' "$staging_workflow" ||
+   rg --quiet '^[[:space:]]+runs-on:.*(self-hosted|\[.*staging-control)' "$staging_workflow"; then
+  echo "workflow-security: staging deploy must target only the staging-control runner label" >&2
+  failed=true
+fi
 
 if rg --quiet 'pull_request_target' "$workflows"; then
   echo "workflow-security: pull_request_target is forbidden in this public repository" >&2

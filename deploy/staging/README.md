@@ -104,9 +104,9 @@ private network.
 
 ## Protected staging deployment
 
-Install a GitHub Actions runner on the control host with labels
-`self-hosted`, `linux`, `x64`, and `staging-control`. Do not use this runner for
-pull-request workflows. Give its service account passwordless sudo permission
+Install a GitHub Actions runner on the control host with only the
+`staging-control` label. Register it with `--no-default-labels` so it only
+accepts explicitly targeted jobs. Give its service account passwordless sudo permission
 for these two root-owned helpers only:
 
 ```text
@@ -130,13 +130,14 @@ The release installer does not finish a failed promotion until the previously
 active commit has recovered readiness; a rollback that cannot become ready is
 reported separately in its logs.
 All remote actions in this repository are pinned to immutable commit SHAs, and
-CI rejects `pull_request_target` or use of the self-hosted label outside the
+CI rejects `pull_request_target` or use of self-hosted runner labels outside the
 protected staging workflow.
 
 Create a GitHub environment named `staging`, restrict deployments to the `main`
 branch, and add:
 
-- environment variable `WERKT_STAGING_URL` containing the private TLS URL.
+- environment variable `WERKT_STAGING_URL` containing the private TLS URL for
+  the GitHub deployment link.
 
 Do not add a required reviewer to this staging environment. The workflow is
 manual, accepts only the current `main` commit, and verifies the exact target,
@@ -158,10 +159,19 @@ accept the pinned syntax, so the protected upgrade can adopt and execute it.
 Run the **Deploy staging** workflow manually. It verifies the current `main`,
 builds one immutable target-bound binary, checks its checksum on the control
 host, switches the managed symlink, and rolls back automatically unless
-`/readyz` reports the expected commit. The final smoke test confirms the exact
+`/readyz` reports the expected commit. The runner checks the control plane over
+loopback. The final smoke test confirms the exact
 `staging` / `staging-control` operator scope, workspace, authentication boundary,
 database readiness, build identity, retained artifact verification, and one
 attested canary execution.
+
+Run the same HTTP checks against the TLS ingress from a Tailnet-connected host:
+
+```bash
+WERKT_STAGING_URL=https://YOUR_PRIVATE_STAGING_HOST \
+WERKT_EXPECTED_ENVIRONMENT=staging WERKT_EXPECTED_INSTANCE=staging-control \
+WERKT_EXPECTED_COMMIT=COMMIT bash scripts/staging-smoke.sh
+```
 
 ## Backup and restore gate
 

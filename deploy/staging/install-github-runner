@@ -48,6 +48,7 @@ if [[ ! -f $runner_root/.runner ]]; then
     --token "$WERKT_RUNNER_TOKEN" \
     --name "$runner_name" \
     --labels staging-control \
+    --no-default-labels \
     --work "$runner_work" \
     --replace
 fi
