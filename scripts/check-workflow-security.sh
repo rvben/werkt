@@ -3,7 +3,6 @@ set -euo pipefail
 
 repo=${1:-$(git rev-parse --show-toplevel)}
 workflows=$repo/.github/workflows
-staging_workflow=$workflows/deploy-staging.yml
 failed=false
 
 while IFS= read -r match; do
@@ -23,19 +22,13 @@ while IFS= read -r match; do
   fi
 done < <(grep -Ern 'uses:[[:space:]]*[^[:space:]#]+' "$workflows")
 
+# Every job runs on a GitHub-hosted runner. Staging is deployed by an operator
+# from a verified build artifact (scripts/deploy-staging.sh), so no workflow
+# may reach a self-hosted runner or the staging host.
 while IFS= read -r file; do
-  relative=${file#"$repo"/}
-  if [[ $relative != .github/workflows/deploy-staging.yml ]]; then
-    echo "workflow-security: self-hosted or staging runner referenced by $relative" >&2
-    failed=true
-  fi
-done < <(grep -Erl 'self-hosted|staging-control' "$workflows")
-
-if ! grep -Eq '^[[:space:]]+runs-on:[[:space:]]+staging-control[[:space:]]*$' "$staging_workflow" ||
-   grep -Eq '^[[:space:]]+runs-on:.*(self-hosted|\[.*staging-control)' "$staging_workflow"; then
-  echo "workflow-security: staging deploy must target only the staging-control runner label" >&2
+  echo "workflow-security: self-hosted or staging runner referenced by ${file#"$repo"/}" >&2
   failed=true
-fi
+done < <(grep -Erl '^[[:space:]]*(runs-on:.*|-[[:space:]]*)(self-hosted|staging-control)' "$workflows")
 
 if grep -rq 'pull_request_target' "$workflows"; then
   echo "workflow-security: pull_request_target is forbidden in this public repository" >&2
