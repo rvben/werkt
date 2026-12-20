@@ -16,8 +16,10 @@ import (
 )
 
 const (
-	DefaultAPIBase              = "https://api.typesafe.ai/v1"
-	DefaultModel                = "jev-latest"
+	DefaultAPIBase = "https://api.typesafe.ai/v1"
+	// DefaultModel is an exact version because the thresholds below are applied to
+	// its probabilities. Evaluate drafting again before changing it.
+	DefaultModel                = "jev-1.14.0"
 	operationSelectionThreshold = 0.60
 	primaryCandidateThreshold   = 0.18
 	dependencyThreshold         = 0.65

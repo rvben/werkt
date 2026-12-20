@@ -52,7 +52,7 @@ python3 -m unittest discover -s ./release-brief -p 'test_*.py'
 werkt deploy ./release-brief
 ```
 
-Use `WERKT_DRAFT_MODEL` or `--model` to select another TypeSafe model (the default is `jev-latest`), and `WERKT_DRAFT_API_BASE` or `--api-base` to select the API base. Pipe the intent on stdin when it should not appear in shell history. Drafting transmits the intent to TypeSafe; `TYPESAFE_API_KEY` is read from the environment and is never written to the package. Generated operations are intentionally limited to Werkt's embedded Zoom, Google Sheets, OpenAI, and operator-notification capabilities; unsupported integrations remain an explicit authoring task instead of becoming hallucinated code.
+Use `WERKT_DRAFT_MODEL` or `--model` to select another TypeSafe model (the default is `jev-1.14.0`), and `WERKT_DRAFT_API_BASE` or `--api-base` to select the API base. Pipe the intent on stdin when it should not appear in shell history. Drafting transmits the intent to TypeSafe; `TYPESAFE_API_KEY` is read from the environment and is never written to the package. Generated operations are intentionally limited to Werkt's embedded Zoom, Google Sheets, OpenAI, and operator-notification capabilities; unsupported integrations remain an explicit authoring task instead of becoming hallucinated code.
 
 Start PostgreSQL:
 
@@ -358,7 +358,7 @@ artifact and its digest is part of the revision identity. See
 | `WERKT_ENVIRONMENT` | deployment build target, otherwise `development`; operator-visible environment |
 | `WERKT_INSTANCE` | deployment build target, otherwise listen address; operator-visible instance identity |
 | `TYPESAFE_API_KEY` | empty; enables opt-in BYOK Jev workflow drafting when set |
-| `WERKT_DRAFT_MODEL` | `jev-latest`; TypeSafe model used for workflow drafting |
+| `WERKT_DRAFT_MODEL` | `jev-1.14.0`; TypeSafe model used for workflow drafting |
 | `WERKT_DRAFT_API_BASE` | TypeSafe API default; override for compatible endpoints |
 | `WERKT_MANAGEMENT_TOKEN` | empty; legacy full-access management token |
 | `WERKT_MANAGEMENT_READ_TOKEN` | empty; inventory, run, deployment, and audit reads |

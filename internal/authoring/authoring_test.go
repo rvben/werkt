@@ -39,7 +39,7 @@ func TestClientRequestsTypedJevDecisionsAndCompilesDraft(t *testing.T) {
 		if err := json.NewDecoder(request.Body).Decode(&body); err != nil {
 			t.Fatal(err)
 		}
-		if body.Model != "jev-latest" || !strings.Contains(body.State["automation_intent"].(string), "Friday") {
+		if body.Model != "jev-1.14.0" || !strings.Contains(body.State["automation_intent"].(string), "Friday") {
 			t.Fatalf("request body = %#v", body)
 		}
 		if body.Questions["primary_operation"].Type != "choice" || body.Questions["requires_approval"].Type != "noul" || body.Questions["risk"].Type != "score" {
@@ -48,7 +48,7 @@ func TestClientRequestsTypedJevDecisionsAndCompilesDraft(t *testing.T) {
 		return jsonResponse(http.StatusOK, validJevResponse()), nil
 	})
 
-	value, err := (Client{APIBase: "http://127.0.0.1/v1", APIKey: "test-key", Model: "jev-latest", HTTPClient: &http.Client{Transport: transport}}).Generate(
+	value, err := (Client{APIBase: "http://127.0.0.1/v1", APIKey: "test-key", HTTPClient: &http.Client{Transport: transport}}).Generate(
 		context.Background(), "Every Friday, summarize the supplied sheet and notify the operator.", "release-brief", "Europe/Amsterdam",
 	)
 	if err != nil {
@@ -154,7 +154,7 @@ func TestWritePackageBuildsValidatedReviewableArtifact(t *testing.T) {
 	root := t.TempDir()
 	output := filepath.Join(root, "release-brief")
 	result, err := WritePackage(validDraft(), PackageOptions{
-		OutputDirectory: output, Project: "engineering", Folder: "release", Model: "jev-latest",
+		OutputDirectory: output, Project: "engineering", Folder: "release", Model: DefaultModel,
 		IntentDigest: IntentDigest("confidential customer alpha phrase"),
 	})
 	if err != nil {
