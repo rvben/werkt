@@ -44,6 +44,15 @@ werkt draft --project engineering --output ./release-brief \
 
 Werkt sends one speculative fan-out request containing Choice, Score, and Noul questions for the trigger, primary and optional operations, dependency edges, approval need, and execution risk. It validates every typed answer and probability distribution, applies explicit confidence thresholds, builds an acyclic graph, and inserts a durable approval gate for consequential work. The package contains `automation.yaml`, `main.py`, an auditable `workflow_plan.py`, focused `unittest` tests, `werkt.plan.json`, and a review checklist. An existing output path is never overwritten.
 
+Werkt reads a schedule from the intent itself, in English or Dutch: one repetition and one time, such as `every weekday at 08:00`, `every Monday and Thursday at 9 pm`, `op de eerste dag van elke maand om 08:00`, or `every 15 minutes`. Without am or pm the time is read as a 24-hour clock. If the intent names no time, Werkt assumes 09:00. The draft repeats the cron expression, the timezone, and an assumed time as a warning; check that they match what you meant. `--timezone` sets the timezone (the default is UTC).
+
+Drafting stops with an error when the intent holds timing words that Werkt cannot place, for example `every other Friday` or `every day except Sunday`. It then writes no package, and it does not fall back to another trigger. Reword the schedule, or pass it yourself with `--cron`. The draft also carries a warning when the intent seems to name a schedule but Jev chose another trigger.
+
+```bash
+werkt draft --cron '0 8-17 * * 1-5' --timezone Europe/Amsterdam --output ./office-hours \
+  'Every hour during office hours, read the supplied Google Sheet and notify the operator.'
+```
+
 Review the generated source and warnings, configure the named secrets, then verify it explicitly:
 
 ```bash

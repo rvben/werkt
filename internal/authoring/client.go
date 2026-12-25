@@ -61,7 +61,9 @@ type systemOneResponse struct {
 	} `json:"usage"`
 }
 
-func (c Client) Generate(ctx context.Context, intent, requestedName, timezone string) (Draft, error) {
+// Generate drafts an automation from intent. A cronExpression sets the schedule;
+// when it is empty, a requested schedule is read from the intent itself.
+func (c Client) Generate(ctx context.Context, intent, requestedName, timezone, cronExpression string) (Draft, error) {
 	intent = strings.TrimSpace(intent)
 	if len(intent) < 10 {
 		return Draft{}, errors.New("automation intent must contain at least 10 bytes")
@@ -71,6 +73,12 @@ func (c Client) Generate(ctx context.Context, intent, requestedName, timezone st
 	}
 	if !Enabled(c.APIKey) {
 		return Draft{}, ErrDisabled
+	}
+	cronExpression = strings.TrimSpace(cronExpression)
+	if cronExpression != "" {
+		if err := validateCron(cronExpression); err != nil {
+			return Draft{}, err
+		}
 	}
 	model := strings.TrimSpace(c.Model)
 	if model == "" {
@@ -98,7 +106,7 @@ func (c Client) Generate(ctx context.Context, intent, requestedName, timezone st
 	if err := validateAnswers(response.Answers, questions); err != nil {
 		return Draft{}, fmt.Errorf("validate Jev decisions: %w", err)
 	}
-	draft, err := compileDraft(intent, requestedName, timezone, response)
+	draft, err := compileDraft(intent, requestedName, timezone, cronExpression, response)
 	if err != nil {
 		return Draft{}, err
 	}

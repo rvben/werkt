@@ -15,7 +15,7 @@ type selectedOperation struct {
 	DependsOn   []string
 }
 
-func compileDraft(intent, requestedName, timezone string, response systemOneResponse) (Draft, error) {
+func compileDraft(intent, requestedName, timezone, cronExpression string, response systemOneResponse) (Draft, error) {
 	primary := response.Answers["primary_operation"]
 	if _, ok := operationByID(primary.Choice); !ok {
 		return Draft{}, errors.New("Jev selected an unavailable primary operation")
@@ -36,7 +36,10 @@ func compileDraft(intent, requestedName, timezone string, response systemOneResp
 		}
 	}
 	triggerAnswer := response.Answers["trigger"]
-	trigger, triggerWarnings := compileTrigger(triggerAnswer.Choice, intent, timezone)
+	trigger, triggerWarnings, err := compileTrigger(triggerAnswer.Choice, intent, timezone, cronExpression)
+	if err != nil {
+		return Draft{}, err
+	}
 	approvalProbability := response.Answers["requires_approval"].Noul
 	risk := response.Answers["risk"].Score
 	requiresApproval := approvalProbability >= approvalThreshold || risk >= 2 || hasDestructiveOperation(selected)
@@ -132,56 +135,27 @@ func resolveOperationConflicts(selected []selectedOperation, primary string) []s
 	return append(selected[:remove], selected[remove+1:]...)
 }
 
-func compileTrigger(choice, intent, timezone string) (Trigger, []string) {
+// compileTrigger prefers an explicit cron expression over the trigger that Jev
+// reads in the request.
+func compileTrigger(choice, intent, timezone, cronExpression string) (Trigger, []string, error) {
+	if cronExpression != "" {
+		return Trigger{ID: "scheduled", Type: "schedule", Cron: cronExpression, Timezone: timezone}, nil, nil
+	}
+	if choice == "schedule" {
+		return scheduleTrigger(intent, timezone)
+	}
+	var warnings []string
+	if namesRepetition(intent) {
+		warnings = append(warnings, fmt.Sprintf("The request seems to name a schedule, but Jev chose the %s trigger. If the automation should run on a schedule, draft it again with --cron.", choice))
+	}
 	switch choice {
 	case "email":
-		return Trigger{ID: "inbound-email", Type: "email", TokenSecret: "trigger/email-token"}, nil
+		return Trigger{ID: "inbound-email", Type: "email", TokenSecret: "trigger/email-token"}, warnings, nil
 	case "ntfy":
-		return Trigger{ID: "ntfy-message", Type: "ntfy", Server: "https://ntfy.sh", Topic: "replace-with-private-topic", TokenSecret: "trigger/ntfy-token"}, []string{"Replace the placeholder ntfy server/topic and corresponding egress host before deployment."}
-	case "schedule":
-		if cron, ok := inferCron(intent); ok {
-			return Trigger{ID: "scheduled", Type: "schedule", Cron: cron, Timezone: timezone}, nil
-		}
-		return Trigger{ID: "on-demand", Type: "webhook", Secret: "trigger/webhook"}, []string{"Jev identified a schedule, but Werkt could not map the cadence safely; the draft uses a webhook until an explicit cron schedule is configured."}
+		return Trigger{ID: "ntfy-message", Type: "ntfy", Server: "https://ntfy.sh", Topic: "replace-with-private-topic", TokenSecret: "trigger/ntfy-token"}, append(warnings, "Replace the placeholder ntfy server/topic and corresponding egress host before deployment."), nil
 	default:
-		return Trigger{ID: "on-demand", Type: "webhook", Secret: "trigger/webhook"}, nil
+		return Trigger{ID: "on-demand", Type: "webhook", Secret: "trigger/webhook"}, warnings, nil
 	}
-}
-
-var clockPattern = regexp.MustCompile(`(?i)\b(?:at\s+([01]?\d|2[0-3])(?::([0-5]\d))?|([01]?\d|2[0-3]):([0-5]\d))\b`)
-
-func inferCron(intent string) (string, bool) {
-	lower := strings.ToLower(intent)
-	if strings.Contains(lower, "every hour") || strings.Contains(lower, "hourly") {
-		return "0 * * * *", true
-	}
-	hour, minute := "9", "0"
-	if match := clockPattern.FindStringSubmatch(lower); match != nil {
-		hourValue, minuteValue := match[1], match[2]
-		if hourValue == "" {
-			hourValue, minuteValue = match[3], match[4]
-		}
-		hour = strings.TrimLeft(hourValue, "0")
-		if hour == "" {
-			hour = "0"
-		}
-		if minuteValue != "" {
-			minute = strings.TrimLeft(minuteValue, "0")
-			if minute == "" {
-				minute = "0"
-			}
-		}
-	}
-	weekdays := []string{"sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"}
-	for day, label := range weekdays {
-		if strings.Contains(lower, label) {
-			return fmt.Sprintf("%s %s * * %d", minute, hour, day), true
-		}
-	}
-	if strings.Contains(lower, "every day") || strings.Contains(lower, "daily") {
-		return fmt.Sprintf("%s %s * * *", minute, hour), true
-	}
-	return "", false
 }
 
 func hasDestructiveOperation(selected []selectedOperation) bool {

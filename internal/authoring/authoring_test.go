@@ -49,7 +49,7 @@ func TestClientRequestsTypedJevDecisionsAndCompilesDraft(t *testing.T) {
 	})
 
 	value, err := (Client{APIBase: "http://127.0.0.1/v1", APIKey: "test-key", HTTPClient: &http.Client{Transport: transport}}).Generate(
-		context.Background(), "Every Friday, summarize the supplied sheet and notify the operator.", "release-brief", "Europe/Amsterdam",
+		context.Background(), "Every Friday, summarize the supplied sheet and notify the operator.", "release-brief", "Europe/Amsterdam", "",
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -77,7 +77,7 @@ func TestClientRejectsMissingJevAnswer(t *testing.T) {
 		return jsonResponse(http.StatusOK, response), nil
 	})}
 	_, err := (Client{APIBase: "http://localhost/v1", APIKey: "test-key", HTTPClient: client}).Generate(
-		context.Background(), "Create a weekly release brief from engineering systems.", "release-brief", "UTC",
+		context.Background(), "Create a weekly release brief from engineering systems.", "release-brief", "UTC", "",
 	)
 	if err == nil || !strings.Contains(err.Error(), `answer "risk" is missing`) {
 		t.Fatalf("error = %v", err)
@@ -94,7 +94,7 @@ func TestClientRetriesTypeSafeOverload(t *testing.T) {
 		return jsonResponse(http.StatusOK, validJevResponse()), nil
 	})}
 	if _, err := (Client{APIBase: "http://localhost/v1", APIKey: "test-key", HTTPClient: client}).Generate(
-		context.Background(), "Every Friday summarize a supplied sheet and notify the operator.", "release-brief", "UTC",
+		context.Background(), "Every Friday summarize a supplied sheet and notify the operator.", "release-brief", "UTC", "",
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -108,15 +108,6 @@ func TestDraftValidateRejectsDependencyCycle(t *testing.T) {
 	draft.Steps[0].DependsOn = []string{"publish"}
 	if err := draft.Validate("release-brief"); err == nil || !strings.Contains(err.Error(), "dependency cycle") {
 		t.Fatalf("error = %v", err)
-	}
-}
-
-func TestInferCronRequiresAnExplicitClockAndMapsWeekdays(t *testing.T) {
-	if cron, ok := inferCron("Every Friday at 14:30, prepare sheet 12"); !ok || cron != "30 14 * * 5" {
-		t.Fatalf("cron = %q, ok = %v", cron, ok)
-	}
-	if cron, ok := inferCron("Every Friday, prepare sheet 12"); !ok || cron != "0 9 * * 5" {
-		t.Fatalf("default cron = %q, ok = %v", cron, ok)
 	}
 }
 

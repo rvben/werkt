@@ -89,7 +89,8 @@ func draftCommand(arguments []string) error {
 	project := flags.String("project", "drafts", "manifest project")
 	folder := flags.String("folder", "", "optional manifest folder")
 	output := flags.String("output", "", "destination directory (defaults to the generated name)")
-	timezone := flags.String("timezone", "UTC", "default IANA timezone for inferred schedules")
+	timezone := flags.String("timezone", "UTC", "IANA timezone for the schedule")
+	cronExpression := flags.String("cron", "", "five-field cron schedule to use instead of the one in the intent")
 	modelDefault := os.Getenv("WERKT_DRAFT_MODEL")
 	if modelDefault == "" {
 		modelDefault = authoring.DefaultModel
@@ -113,7 +114,7 @@ func draftCommand(arguments []string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	draft, err := (authoring.Client{APIBase: *apiBase, APIKey: apiKey, Model: *model}).Generate(ctx, intent, *name, *timezone)
+	draft, err := (authoring.Client{APIBase: *apiBase, APIKey: apiKey, Model: *model}).Generate(ctx, intent, *name, *timezone, *cronExpression)
 	if err != nil {
 		return err
 	}
