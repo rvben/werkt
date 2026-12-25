@@ -116,6 +116,8 @@ An email trigger requires `config.tokenSecret`. The sender supplies the resolved
 
 An ntfy trigger may use `config.tokenSecret`. Werkt resolves it only when opening the subscription and sends it as a bearer token. A missing vault or value prevents the connection and retries with backoff.
 
+A message that cannot be read or stored, such as one whose text contains the JSON escape `\u0000`, is logged with its message ID and ignored. The messages after it are queued as usual.
+
 ## Runtime injection and redaction
 
 `runtime.secrets` maps guest environment-variable names to vault names:

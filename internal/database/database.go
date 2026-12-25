@@ -1969,6 +1969,14 @@ func StorableText(value string) string {
 	return strings.ReplaceAll(strings.ToValidUTF8(value, replacement), "\x00", replacement)
 }
 
+// IsUnstorableData reports whether the database refused the data itself, such
+// as JSON text with the escape \u0000. Storing the same data again would fail
+// in the same way.
+func IsUnstorableData(err error) bool {
+	refused, ok := errors.AsType[*pgconn.PgError](err)
+	return ok && strings.HasPrefix(refused.Code, "22") // SQLSTATE class 22, data exception
+}
+
 func (s *Store) DeploymentCancellationRequested(ctx context.Context, deploymentID, workerID string) (bool, error) {
 	var owner string
 	var requested bool

@@ -177,6 +177,12 @@ func (r *NtfyReconciler) consume(ctx context.Context, definition domain.TriggerD
 			"source": "ntfy",
 			"topic":  message.Topic,
 		})
+		// The topic sends its cached messages again on every connection, so
+		// disconnecting on this one would hide every message behind it.
+		if database.IsUnstorableData(err) {
+			slog.Warn("ignored ntfy message that cannot be stored", "trigger", ntfyKey(definition), "message", message.ID, "error", err)
+			continue
+		}
 		if err != nil {
 			return err
 		}
