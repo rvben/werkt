@@ -224,3 +224,34 @@ func TestAPanicWhileDeployingFailsThatDeployment(t *testing.T) {
 		t.Fatalf("steps = %+v", value.Steps)
 	}
 }
+
+func TestACancelledDeploymentWhoseWorkerDiedIsFinished(t *testing.T) {
+	for name, damage := range map[string]string{
+		"readable":   `SELECT 1`,
+		"unreadable": `UPDATE deployments SET source_path = '/elsewhere'`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := testContext(t)
+			plane := newControlPlane(t, ctx)
+			plane.submit(t, ctx, "dep-cancelled", manifestFor("cancelled", shellRuntime), "true")
+			if value, err := plane.store.AcquireDeployment(ctx, "dead worker", time.Minute); err != nil || value == nil {
+				t.Fatalf("acquire = %v, err = %v", value, err)
+			}
+			if _, err := plane.store.RequestDeploymentCancellation(ctx, "dep-cancelled", "agent:test"); err != nil {
+				t.Fatal(err)
+			}
+			for _, statement := range []string{damage, `UPDATE deployments SET lease_expires_at = now() - interval '1 second'`} {
+				if _, err := plane.admin.Exec(ctx, statement); err != nil {
+					t.Fatal(err)
+				}
+			}
+			plane.deployer = service.NewDeployer(plane.store, plane.dataDir, nil, nil, func(_ context.Context, value domain.Manifest) (domain.Manifest, error) {
+				t.Error("the cancelled deployment was started again")
+				return value, nil
+			})
+			if value := plane.deployed(t, ctx, "dep-cancelled"); value.Status != domain.DeploymentCancelled {
+				t.Fatalf("deployment = %s: %s", value.Status, value.Error)
+			}
+		})
+	}
+}

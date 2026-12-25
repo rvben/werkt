@@ -1769,15 +1769,18 @@ func (s *Store) getDeploymentByIdempotencyKey(ctx context.Context, idempotencyKe
 	return value, err
 }
 
+// AcquireDeployment claims the oldest deployment that is queued, or whose worker
+// let the lease expire. That includes one being cancelled: every step of it
+// returns ErrDeploymentCancelled, and the caller finishes the cancellation.
 func (s *Store) AcquireDeployment(ctx context.Context, workerID string, leaseDuration time.Duration) (*domain.RunnableDeployment, error) {
 	var value domain.RunnableDeployment
 	var provenanceJSON []byte
 	err := s.pool.QueryRow(ctx, `
 		WITH candidate AS (
 			SELECT id FROM deployments
-			WHERE cancel_requested_at IS NULL AND (status = $3 OR (
+			WHERE status = $3 OR (
 				status IN ($4, $5, $6, $7) AND lease_expires_at < now()
-			))
+			)
 			ORDER BY created_at
 			FOR UPDATE SKIP LOCKED
 			LIMIT 1
@@ -1812,6 +1815,9 @@ func (s *Store) AcquireDeployment(ctx context.Context, workerID string, leaseDur
 		// The claim is committed, so a deployment nobody can read would be
 		// claimed again at every lease expiry.
 		err = fmt.Errorf("read deployment %s: %w", value.ID, err)
+		if value.CancelRequestedAt != nil {
+			return nil, errors.Join(err, s.CompleteDeploymentCancellation(ctx, value.ID, workerID))
+		}
 		return nil, errors.Join(err, s.FailDeployment(ctx, value.ID, workerID, err))
 	}
 	return &value, nil
