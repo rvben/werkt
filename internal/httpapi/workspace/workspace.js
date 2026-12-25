@@ -706,8 +706,8 @@
     const scheduled = enabled.filter((trigger) => trigger.nextFireAt)
       .sort((left, right) => new Date(left.nextFireAt) - new Date(right.nextFireAt));
     if (scheduled.length) return `Scheduled ${relativeTimeElement(scheduled[0].nextFireAt)}`;
-    if (enabled.length) return "Waiting for an event";
-    return "No enabled trigger";
+    if (enabled.some((trigger) => trigger.type !== "schedule")) return "Waiting for an event";
+    return enabled.length ? "No upcoming run" : "No enabled trigger";
   }
 
   function executionProtection(execution) {
@@ -1182,7 +1182,7 @@
     if (!triggers.length) return `<div class="empty-state"><div class="empty-state-inner"><h2>No triggers configured</h2><p>Declare an event source in <span class="mono">automation.yaml</span> and deploy a new revision.</p></div></div>`;
     return `<table class="data-table"><thead><tr><th class="wide">Trigger</th><th>Configuration</th><th class="hide-tablet">Next event</th><th class="status-column">State</th></tr></thead><tbody>${triggers.map((trigger) => {
       const effective = Boolean(automationEnabled && trigger.enabled);
-      return `<tr><td data-label="Trigger"><span class="trigger-type">${icon(icons[trigger.type] || "code")}<span>${escapeHTML(trigger.id)}</span></span></td><td data-label="Config">${escapeHTML(triggerConfiguration(trigger))}</td><td data-label="Next" class="hide-tablet tabular">${trigger.nextFireAt ? relativeTimeElement(trigger.nextFireAt) : "On event"}</td><td data-label="State"><span class="status-badge status-${effective ? "active" : "paused"}">${effective ? "Enabled" : "Paused"}</span></td></tr>`;
+      return `<tr><td data-label="Trigger"><span class="trigger-type">${icon(icons[trigger.type] || "code")}<span>${escapeHTML(trigger.id)}</span></span></td><td data-label="Config">${escapeHTML(triggerConfiguration(trigger))}</td><td data-label="Next" class="hide-tablet tabular">${trigger.nextFireAt ? relativeTimeElement(trigger.nextFireAt) : trigger.type === "schedule" ? "No upcoming run" : "On event"}</td><td data-label="State"><span class="status-badge status-${effective ? "active" : "paused"}">${effective ? "Enabled" : "Paused"}</span></td></tr>`;
     }).join("")}</tbody></table>`;
   }
 
@@ -2132,6 +2132,7 @@
       "automation.rolled_back": "Automation rolled back",
       "automation.paused": "Automation paused",
       "automation.resumed": "Automation resumed",
+      "schedule.stopped": "Schedule stopped",
       "run.queued_manually": "Diagnostic run queued",
     };
     return values[action] || String(action || "Activity").replaceAll(".", " ");

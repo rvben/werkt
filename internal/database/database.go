@@ -490,11 +490,10 @@ func replaceTriggers(ctx context.Context, tx pgx.Tx, automationID, revisionID st
 		}
 		var nextFireAt *time.Time
 		if trigger.Type == "schedule" && trigger.IsEnabled() {
-			next, err := nextSchedule(trigger.Config, time.Now())
+			nextFireAt, err = planSchedule(ctx, tx, automationID, trigger.ID, trigger.Config, time.Now())
 			if err != nil {
 				return fmt.Errorf("calculate schedule %s: %w", trigger.ID, err)
 			}
-			nextFireAt = &next
 		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO triggers (automation_id, id, revision_id, type, config, enabled, next_fire_at)
@@ -726,12 +725,16 @@ func (s *Store) EnqueueDueSchedules(ctx context.Context, now time.Time, limit in
 
 	created := 0
 	for _, item := range dueTriggers {
-		next, err := nextSchedule(item.config, item.fireAt)
+		next, err := planSchedule(ctx, tx, item.automationID, item.triggerID, item.config, item.fireAt)
 		if err != nil {
 			return 0, err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE triggers SET next_fire_at = $3, updated_at = now() WHERE automation_id = $1 AND id = $2`, item.automationID, item.triggerID, next); err != nil {
 			return 0, err
+		}
+		// The zero time stands for a date that never occurs, so nothing is due.
+		if item.fireAt.IsZero() {
+			continue
 		}
 		data, _ := json.Marshal(map[string]any{"scheduledAt": item.fireAt.UTC()})
 		externalID := item.fireAt.UTC().Format(time.RFC3339Nano)
@@ -1378,7 +1381,7 @@ func (s *Store) SetAutomationEnabled(ctx context.Context, automationID string, e
 		rows.Close()
 		now := time.Now()
 		for _, schedule := range schedules {
-			next, err := nextSchedule(schedule.config, now)
+			next, err := planSchedule(ctx, tx, automationID, schedule.id, schedule.config, now)
 			if err != nil {
 				return false, err
 			}
@@ -2278,6 +2281,22 @@ func (s *Store) ListNtfyTriggers(ctx context.Context) ([]domain.TriggerDefinitio
 		values = append(values, item)
 	}
 	return values, rows.Err()
+}
+
+// planSchedule returns when a stored schedule fires next. For an expression that
+// never fires it returns nil and records that in the audit trail: that schedule
+// stops, and the others keep running.
+func planSchedule(ctx context.Context, tx pgx.Tx, automationID, triggerID string, config map[string]any, after time.Time) (*time.Time, error) {
+	next, err := nextSchedule(config, after)
+	if invalid, ok := errors.AsType[schedule.InvalidError](err); ok {
+		return nil, insertAuditEvent(ctx, tx, "schedule.stopped", automationID, "system:scheduler", map[string]any{
+			"triggerId": triggerID, "cron": config["cron"], "reason": invalid.Error(),
+		})
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &next, nil
 }
 
 func nextSchedule(config map[string]any, after time.Time) (time.Time, error) {

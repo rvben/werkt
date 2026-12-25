@@ -109,6 +109,7 @@ func TestValidateReportsUnusableSchedules(t *testing.T) {
 	}
 	for cron, want := range map[string]string{
 		"0 25 * * *": "end of range (25)",
+		"0 8 31 2 *": "its date never occurs",
 		"TZ=UTC":     "the cron fields must follow the time zone",
 	} {
 		if err := validate(cron); err == nil || !strings.Contains(err.Error(), "triggers[0].config.cron is invalid: ") || !strings.Contains(err.Error(), want) {

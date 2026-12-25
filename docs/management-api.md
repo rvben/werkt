@@ -159,6 +159,8 @@ Artifact retention intentionally makes sufficiently old inactive revisions unava
 
 Pausing blocks schedule, webhook, email, and ntfy ingestion. Manual runs remain available for diagnosis. Resuming recalculates each schedule from the next future occurrence, so missed intervals are not replayed as a backlog. Redeployment preserves the paused state.
 
+Validation refuses a schedule whose cron expression cannot be read or whose date never occurs, such as `0 8 31 2 *`. If an active automation still holds one, Werkt stops only that schedule: a run that was already planned still starts, but Werkt plans no new one, omits `nextFireAt`, and records a `schedule.stopped` audit event with the trigger, the expression, and the reason. The other triggers keep working, also after a resume or a rollback. Deploy a corrected package to start the schedule again.
+
 `POST /api/v1/automations/{id}/rollback` with `{"revisionId":"rev_..."}` first verifies the retained artifact digest and Ed25519 signature, then atomically reactivates that revision and reconstructs its effective triggers. Verification failure returns `409` without changing active state. Repeating a rollback to the active revision is a no-op. The equivalent CLI is `werkt rollback AUTOMATION_ID REVISION_ID`.
 
 ## Manual runs
@@ -198,4 +200,4 @@ approval is pending is refused for this reason; see
 
 `GET /api/v1/runs` accepts `automation`, `status`, `limit`, and opaque `cursor` filters. `limit` must be from 1 to 500. Listings return log-free summaries; `GET /api/v1/runs/{id}` returns the full event identity, sanitized logs, error, and structured result. A next page is advertised with `X-Werkt-Next-Cursor` and a relative `Link`.
 
-`GET /api/v1/audit` accepts `automation`, `action`, `actor`, RFC 3339 `since`/`until`, `limit`, and opaque `cursor`. Deployments, pause/resume changes, newly created manual runs, secret lifecycle changes, retention plans, and retention outcomes are recorded transactionally with their database state change. Idempotent no-ops do not create duplicate audit events.
+`GET /api/v1/audit` accepts `automation`, `action`, `actor`, RFC 3339 `since`/`until`, `limit`, and opaque `cursor`. Deployments, pause/resume changes, stopped schedules, newly created manual runs, secret lifecycle changes, retention plans, and retention outcomes are recorded transactionally with their database state change. Idempotent no-ops do not create duplicate audit events.

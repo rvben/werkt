@@ -27,12 +27,8 @@ func validateCron(expression string) error {
 	if len(strings.Fields(expression)) != 5 {
 		return errors.New("invalid cron schedule: it must have the five fields MINUTE HOUR DAY MONTH WEEKDAY")
 	}
-	next, err := schedule.Next(expression, time.Now())
-	if err != nil {
+	if _, err := schedule.Next(expression, time.Now()); err != nil {
 		return fmt.Errorf("invalid cron schedule: %w", err)
-	}
-	if next.IsZero() {
-		return errors.New("invalid cron schedule: its date never occurs")
 	}
 	return nil
 }

@@ -1008,7 +1008,7 @@ components:
                   type: {type: string}
                   enabled: {type: boolean}
                   config: {type: object, additionalProperties: true}
-                  nextFireAt: {type: string, format: date-time}
+                  nextFireAt: {type: string, format: date-time, description: Absent for a trigger that is not a schedule and for a schedule without an upcoming run.}
                 required: [id, type, enabled, config]
             revisions:
               type: array

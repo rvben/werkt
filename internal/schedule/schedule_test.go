@@ -41,7 +41,7 @@ func TestNextRejectsExpressionsItCannotRead(t *testing.T) {
 		"":                           "empty spec",
 		"0 8 * *":                    "expected exactly 5 fields",
 		"0 25 * * *":                 "end of range (25)",
-		"TZ=Mars/Olympus 0 8 * * *":  "bad location",
+		"TZ=Mars/Olympus 0 8 * * *":  "unknown time zone Mars/Olympus",
 		"TZ=UTC ":                    "expected exactly 5 fields",
 		"TZ=UTC":                     "must follow the time zone",
 		"CRON_TZ=Europe/Amsterdam":   "must follow the time zone",

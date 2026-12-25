@@ -149,7 +149,7 @@ func TestWorkspaceBrowserFlowEdgeCases(t *testing.T) {
 			if err := json.Unmarshal([]byte(html.UnescapeString(string(match[1]))), &results); err != nil {
 				t.Fatal(err)
 			}
-			for _, key := range []string{"longOverview", "manySources", "portsAligned", "historicalSource", "missingEvidence", "longDiagnosis", "failureBeforeExecution", "manualDefinition"} {
+			for _, key := range []string{"longOverview", "manySources", "portsAligned", "historicalSource", "missingEvidence", "longDiagnosis", "failureBeforeExecution", "manualDefinition", "stoppedSchedule"} {
 				if results[key] != true {
 					t.Errorf("%s failed: %#v", key, results)
 				}
@@ -187,7 +187,11 @@ func workspaceEdgeBrowserFixture(response http.ResponseWriter, request *http.Req
 				case map[string]any:
 					if _, exists := item["manifest"]; exists {
 						triggers := []any{}
-						if request.URL.Query().Get("edge") != "manual" {
+						switch request.URL.Query().Get("edge") {
+						case "manual":
+						case "stopped":
+							triggers = append(triggers, map[string]any{"id": "yearly", "type": "schedule", "enabled": true, "config": map[string]any{"cron": "0 8 31 2 *", "timezone": "UTC"}})
+						default:
 							for n := 0; n < 20; n++ {
 								triggers = append(triggers, map[string]any{"id": strings.Repeat("international-reconciliation-", 4) + string(rune('a'+n)), "type": "webhook", "enabled": true, "config": map[string]any{"provider": "zoom"}})
 							}
@@ -557,6 +561,13 @@ const workspaceEdgeBrowserDriver = `
       await waitFor(() => document.querySelector('.flow-map')?.textContent.includes('No manifest triggers'));
       await waitFor(() => document.querySelectorAll('.flow-wires path').length === 3);
       results.manualDefinition = document.querySelector('.flow-map').textContent.includes('Manual runs remain available') && aligned();
+      window.fetch=(path,opts) => originalFetch(String(path).includes('/api/v1/automations/') ? String(path)+'?edge=stopped' : path,opts);
+      document.querySelector('[data-automation-tab="overview"]').click();
+      document.querySelector('#refresh-button').click();
+      await waitFor(() => document.querySelector('#automation-panel-overview td[data-label="Next"]'));
+      const nextCell = document.querySelector('#automation-panel-overview td[data-label="Next"]');
+      const nextFact = [...document.querySelectorAll('.fact')].find((fact) => fact.querySelector('dt').textContent === 'Next event').querySelector('dd');
+      results.stoppedSchedule = nextCell.textContent === 'No upcoming run' && nextFact.textContent === 'No upcoming run';
     } catch(error) { results.error=String(error);results.pathCount=document.querySelectorAll(".flow-wires path").length; }
     const pre=document.createElement('pre');pre.id='browser-test-results';pre.textContent=JSON.stringify(results);document.body.append(pre);
   });
