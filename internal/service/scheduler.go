@@ -24,7 +24,8 @@ func (s *Scheduler) Run(ctx context.Context) {
 		count, err := s.store.EnqueueDueSchedules(ctx, time.Now(), 100)
 		if err != nil && ctx.Err() == nil {
 			slog.Error("scheduler iteration failed", "error", err)
-		} else if count > 0 {
+		}
+		if count > 0 {
 			slog.Info("scheduled runs queued", "count", count)
 		}
 		select {

@@ -163,6 +163,39 @@ func TestAnUnreadableStoredScheduleLeavesTheOthersRunning(t *testing.T) {
 	}
 }
 
+// A schedule that fails for another reason than its date stays planned, is
+// named in the error of every round, and does not hold up the others.
+func TestAFailingScheduleLeavesTheOthersRunning(t *testing.T) {
+	for name, breakage := range map[string]string{
+		"config that is not an object":       `UPDATE triggers SET config = '[]' WHERE automation_id = 'broken'`,
+		"unavailable time zone":              `UPDATE triggers SET config = '{"cron": "* * * * *", "timezone": "Mars/Olympus"}' WHERE automation_id = 'broken'`,
+		"more retries than a run can record": `UPDATE revisions SET manifest = jsonb_set(manifest, '{execution,retries}', '9999999999') WHERE automation_id = 'broken'`,
+		"unreadable manifest":                `UPDATE revisions SET manifest = '[]' WHERE automation_id = 'broken'`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			fixture := newScheduleFixture(t)
+			fixture.deploy("broken", "a", "* * * * *")
+			fixture.deploy("minutely", "b", "* * * * *")
+			fixture.exec(breakage)
+			// The broken schedule is always the first in the round.
+			fixture.exec(`UPDATE triggers SET next_fire_at = next_fire_at - interval '1 second' WHERE automation_id = 'broken'`)
+			now := time.Now()
+			for day := 1; day <= 3; day++ {
+				created, err := fixture.store.EnqueueDueSchedules(fixture.ctx, now.AddDate(0, 0, day), 100)
+				if created != 1 || err == nil || !strings.Contains(err.Error(), "schedule broken/timer-0: ") {
+					t.Errorf("round %d: created=%d err=%v", day, created, err)
+				}
+			}
+			if runs := fixture.runs("minutely"); runs != 3 {
+				t.Errorf("the good schedule ran %d times in 3 rounds", runs)
+			}
+			if runs, scheduled, stops := fixture.runs("broken"), fixture.scheduled("broken"), fixture.stops("broken"); runs != 0 || scheduled != 1 || stops != 0 {
+				t.Errorf("runs=%d scheduled=%d stops=%d, want 0, 1, and 0", runs, scheduled, stops)
+			}
+		})
+	}
+}
+
 func TestStoppedSchedulesDoNotFillTheRound(t *testing.T) {
 	fixture := newScheduleFixture(t)
 	impossible := make([]string, 101)

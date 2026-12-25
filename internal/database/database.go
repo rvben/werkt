@@ -681,6 +681,9 @@ func enqueueEvent(ctx context.Context, tx pgx.Tx, automationID, triggerID, expec
 	return runID, true, nil
 }
 
+// EnqueueDueSchedules queues a run for every due schedule and plans its next
+// time. A schedule that cannot be handled stays due and is named in the error;
+// the count covers the others, which are queued all the same.
 func (s *Store) EnqueueDueSchedules(ctx context.Context, now time.Time, limit int) (int, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -700,21 +703,10 @@ func (s *Store) EnqueueDueSchedules(ctx context.Context, now time.Time, limit in
 	if err != nil {
 		return 0, err
 	}
-	type due struct {
-		automationID string
-		triggerID    string
-		config       map[string]any
-		fireAt       time.Time
-	}
-	var dueTriggers []due
+	var dueTriggers []dueSchedule
 	for rows.Next() {
-		var item due
-		var configJSON []byte
-		if err := rows.Scan(&item.automationID, &item.triggerID, &configJSON, &item.fireAt); err != nil {
-			rows.Close()
-			return 0, err
-		}
-		if err := json.Unmarshal(configJSON, &item.config); err != nil {
+		var item dueSchedule
+		if err := rows.Scan(&item.automationID, &item.triggerID, &item.configJSON, &item.fireAt); err != nil {
 			rows.Close()
 			return 0, err
 		}
@@ -727,30 +719,58 @@ func (s *Store) EnqueueDueSchedules(ctx context.Context, now time.Time, limit in
 	rows.Close()
 
 	created := 0
+	var failures []error
 	for _, item := range dueTriggers {
-		next, err := planSchedule(ctx, tx, item.automationID, item.triggerID, item.config, item.fireAt)
+		wasCreated, err := enqueueDueSchedule(ctx, tx, item)
 		if err != nil {
-			return 0, err
-		}
-		if _, err := tx.Exec(ctx, `UPDATE triggers SET next_fire_at = $3, updated_at = now() WHERE automation_id = $1 AND id = $2`, item.automationID, item.triggerID, next); err != nil {
-			return 0, err
-		}
-		// The zero time stands for a date that never occurs, so nothing is due.
-		if item.fireAt.IsZero() {
-			continue
-		}
-		data, _ := json.Marshal(map[string]any{"scheduledAt": item.fireAt.UTC()})
-		externalID := item.fireAt.UTC().Format(time.RFC3339Nano)
-		if _, wasCreated, err := enqueueEvent(ctx, tx, item.automationID, item.triggerID, "schedule", externalID, item.fireAt, data, map[string]any{"source": "scheduler"}); err != nil {
-			return 0, err
+			failures = append(failures, fmt.Errorf("schedule %s/%s: %w", item.automationID, item.triggerID, err))
 		} else if wasCreated {
 			created++
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return 0, err
+		return 0, errors.Join(append(failures, err)...)
 	}
-	return created, nil
+	return created, errors.Join(failures...)
+}
+
+type dueSchedule struct {
+	automationID string
+	triggerID    string
+	configJSON   []byte
+	fireAt       time.Time
+}
+
+// enqueueDueSchedule works in a savepoint, so a schedule that fails leaves the
+// round's transaction usable and keeps the time it was due.
+func enqueueDueSchedule(ctx context.Context, round pgx.Tx, item dueSchedule) (bool, error) {
+	tx, err := round.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+
+	var config map[string]any
+	if err := json.Unmarshal(item.configJSON, &config); err != nil {
+		return false, fmt.Errorf("decode config: %w", err)
+	}
+	next, err := planSchedule(ctx, tx, item.automationID, item.triggerID, config, item.fireAt)
+	if err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE triggers SET next_fire_at = $3, updated_at = now() WHERE automation_id = $1 AND id = $2`, item.automationID, item.triggerID, next); err != nil {
+		return false, err
+	}
+	created := false
+	// The zero time stands for a date that never occurs, so nothing is due.
+	if !item.fireAt.IsZero() {
+		data, _ := json.Marshal(map[string]any{"scheduledAt": item.fireAt.UTC()})
+		externalID := item.fireAt.UTC().Format(time.RFC3339Nano)
+		if _, created, err = enqueueEvent(ctx, tx, item.automationID, item.triggerID, "schedule", externalID, item.fireAt, data, map[string]any{"source": "scheduler"}); err != nil {
+			return false, err
+		}
+	}
+	return created, tx.Commit(ctx)
 }
 
 func (s *Store) AcquireRun(ctx context.Context, workerID string, leaseDuration time.Duration) (*domain.RunnableRun, error) {

@@ -161,6 +161,8 @@ Pausing blocks schedule, webhook, email, and ntfy ingestion. Manual runs remain 
 
 Validation refuses a schedule whose cron expression cannot be read or whose date never occurs, such as `0 8 31 2 *`. If an active automation still holds one, Werkt stops only that schedule: a run that was already planned still starts, but Werkt plans no new one, omits `nextFireAt`, and records a `schedule.stopped` audit event with the trigger, the expression, and the reason. The other triggers keep working, also after a resume or a rollback. Deploy a corrected package to start the schedule again.
 
+A schedule that cannot be handled for another reason, such as a time zone this host does not have, stays due. Werkt logs the problem with the name of the automation and the trigger, tries again in every round, and runs the other schedules as usual.
+
 `POST /api/v1/automations/{id}/rollback` with `{"revisionId":"rev_..."}` first verifies the retained artifact digest and Ed25519 signature, then atomically reactivates that revision and reconstructs its effective triggers. Verification failure returns `409` without changing active state. Repeating a rollback to the active revision is a no-op. The equivalent CLI is `werkt rollback AUTOMATION_ID REVISION_ID`.
 
 ## Manual runs
