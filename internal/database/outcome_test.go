@@ -160,3 +160,32 @@ func TestADeploymentWhoseDiagnosticsAreNotTextIsRecorded(t *testing.T) {
 		})
 	}
 }
+
+func TestARunThatCannotBeReadIsFailed(t *testing.T) {
+	ctx := testContext(t)
+	plane := newControlPlane(t, ctx)
+	plane.submit(t, ctx, "dep-unreadable", manifestFor("unreadable", shellRuntime), "true")
+	if value := plane.deployed(t, ctx, "dep-unreadable"); value.Status != domain.DeploymentSucceeded {
+		t.Fatalf("deployment = %s: %s", value.Status, value.Error)
+	}
+	id := plane.start(t, ctx, "unreadable", "run")
+	if _, err := plane.admin.Exec(ctx, `UPDATE revisions SET artifact_path = '/elsewhere'`); err != nil {
+		t.Fatal(err)
+	}
+	run := plane.finished(t, ctx, plane.executor, id)
+	if run.Status != domain.RunFailed || !strings.Contains(run.Error, "/elsewhere") {
+		t.Fatalf("run = %s after %d attempts: %s", run.Status, run.Attempt, run.Error)
+	}
+}
+
+func TestADeploymentThatCannotBeReadIsFailed(t *testing.T) {
+	ctx := testContext(t)
+	plane := newControlPlane(t, ctx)
+	plane.submit(t, ctx, "dep-unreadable", manifestFor("unreadable", shellRuntime), "true")
+	if _, err := plane.admin.Exec(ctx, `UPDATE deployments SET source_path = '/elsewhere'`); err != nil {
+		t.Fatal(err)
+	}
+	if value := plane.deployed(t, ctx, "dep-unreadable"); value.Status != domain.DeploymentFailed || !strings.Contains(value.Error, "/elsewhere") {
+		t.Fatalf("deployment = %s: %s", value.Status, value.Error)
+	}
+}

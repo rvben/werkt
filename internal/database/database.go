@@ -806,21 +806,33 @@ func (s *Store) AcquireRun(ctx context.Context, workerID string, leaseDuration t
 	if err != nil {
 		return nil, err
 	}
-	// The executor runs the automation with this as its working directory.
-	if run.ArtifactPath, err = s.resolveStorageLocation(run.ArtifactPath); err != nil {
-		return nil, err
+	run.State = stateJSON
+	if err := s.readClaimedRun(&run, manifestJSON, provenanceJSON, eventJSON); err != nil {
+		// The claim is committed, so a run nobody can read would be claimed
+		// again at every lease expiry. It fails like any other attempt.
+		err = fmt.Errorf("read run %s: %w", run.ID, err)
+		return nil, errors.Join(err, s.FailRun(ctx, run.Run, workerID, "", err))
 	}
+	return &run, nil
+}
+
+func (s *Store) readClaimedRun(run *domain.RunnableRun, manifestJSON, provenanceJSON, eventJSON []byte) error {
+	// The executor runs the automation with this as its working directory.
+	artifactPath, err := s.resolveStorageLocation(run.ArtifactPath)
+	if err != nil {
+		return err
+	}
+	run.ArtifactPath = artifactPath
 	if err := json.Unmarshal(manifestJSON, &run.Manifest); err != nil {
-		return nil, err
+		return fmt.Errorf("decode manifest: %w", err)
 	}
 	if err := json.Unmarshal(provenanceJSON, &run.Provenance); err != nil {
-		return nil, err
+		return fmt.Errorf("decode provenance: %w", err)
 	}
 	if err := json.Unmarshal(eventJSON, &run.Event); err != nil {
-		return nil, err
+		return fmt.Errorf("decode event: %w", err)
 	}
-	run.State = stateJSON
-	return &run, nil
+	return nil
 }
 
 // RenewRunLease extends a running claim only while it is still owned by the
@@ -1772,11 +1784,15 @@ func (s *Store) AcquireDeployment(ctx context.Context, workerID string, leaseDur
 		return nil, err
 	}
 	// The deployment worker builds the artifact from this directory.
-	if value.SourcePath, err = s.resolveStorageLocation(value.SourcePath); err != nil {
-		return nil, err
+	value.SourcePath, err = s.resolveStorageLocation(value.SourcePath)
+	if err == nil {
+		err = setDeploymentProvenance(&value.Deployment, provenanceJSON)
 	}
-	if err := setDeploymentProvenance(&value.Deployment, provenanceJSON); err != nil {
-		return nil, err
+	if err != nil {
+		// The claim is committed, so a deployment nobody can read would be
+		// claimed again at every lease expiry.
+		err = fmt.Errorf("read deployment %s: %w", value.ID, err)
+		return nil, errors.Join(err, s.FailDeployment(ctx, value.ID, workerID, err))
 	}
 	return &value, nil
 }
