@@ -776,7 +776,18 @@ func enqueueDueSchedule(ctx context.Context, round pgx.Tx, item dueSchedule) (bo
 func (s *Store) AcquireRun(ctx context.Context, workerID string, leaseDuration time.Duration) (*domain.RunnableRun, error) {
 	var run domain.RunnableRun
 	var manifestJSON, eventJSON, stateJSON, provenanceJSON []byte
-	err := s.pool.QueryRow(ctx, `
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	// Two claims at the same moment do not see each other, so both could start
+	// a run of an automation that forbids overlap. The lock is a statement of
+	// its own because a claim sees only what was committed before it began.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('run-claim', 0))`); err != nil {
+		return nil, err
+	}
+	err = tx.QueryRow(ctx, `
 		WITH candidate AS (
 			SELECT r.id, r.automation_id
 			FROM runs r
@@ -824,6 +835,9 @@ func (s *Store) AcquireRun(ctx context.Context, workerID string, leaseDuration t
 		return nil, nil
 	}
 	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
 	run.State = stateJSON
