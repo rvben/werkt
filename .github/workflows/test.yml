@@ -36,6 +36,16 @@ jobs:
           cache: true
       - name: Check workflow security
         run: ./scripts/check-workflow-security.sh
+      - name: Test Python SDK
+        env:
+          PYTHONPATH: sdk/python
+        run: python3 -m unittest discover -s sdk/python/tests -v
+      - name: Test supervised investigation adapter
+        run: python3 -m unittest discover -s scripts -p 'test_investigation.py' -v
+      - name: Test supervised issue dispatcher
+        env:
+          PYTHONPATH: scripts
+        run: python3 -m unittest discover -s deploy/investigator -v
       - name: Vet
         run: go vet ./...
       - name: Test

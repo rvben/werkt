@@ -40,6 +40,14 @@ The embedded workspace may instead use the OIDC session cookie. Configure all of
 
 Health checks and trigger ingress (`/hooks/...` and `/email/...`) do not accept the management token as authority and remain outside this middleware. Trigger ingress has independent per-trigger credentials described in [security.md](security.md).
 
+## Investigation registry
+
+Issue investigations have a read-scoped lookup and operate-scoped reservation
+and versioned update API. Records retain cloud task identity, starting revision,
+findings and patch references independently of automation state and run
+retention. See [supervised investigations](investigations.md) for commands,
+state transitions, failure recovery, authorization and storage limits.
+
 ## Secrets
 
 The management surface exposes encrypted-secret lifecycle without a reveal operation:
@@ -72,9 +80,11 @@ Idempotency-Key: <stable key for this intended deployment>
 X-Werkt-Actor: agent:deployer
 ```
 
-A new upload returns `202 Accepted`; an idempotent retry returns `200 OK` and the original deployment. The response includes `Location` for `GET /api/v1/deployments/{id}` and `Retry-After: 1` while the deployment is not terminal. Reusing an idempotency key for different package bytes returns `409 Conflict`.
+A new upload returns `202 Accepted`; an idempotent retry returns `200 OK` and the original deployment. The response includes `Location` for `GET /api/v1/deployments/{id}` and `Retry-After: 1` while the deployment is not terminal.
 
-The lifecycle is `queued` → `validating` → optional `building` → optional `checking` → `activating` → `succeeded`. Any active stage can become `failed` or `cancelled`. The deployment detail includes ordered validation, build, check, and activation steps with bounded logs, errors, and timings. A successful response includes the automation, source content hash, immutable revision, and `provenance`: the signed artifact digest, effective digest-pinned images, signature algorithm, public key, and installation signing-key fingerprint. Revision activation, provenance persistence, and the transition to `succeeded` commit in the same database transaction.
+An idempotency key names the package, not the archive that carried it. `packageDigest` is the digest of the exact compressed body and stays the integrity check for the upload, while `contentDigest` covers the extracted tree: paths, permission bits, sizes, and contents. The same package compressed a second time can produce different bytes, so it is `contentDigest` the key promises is unchanged. Reusing a key for different package contents returns `409 Conflict`; reusing it for the same contents replays the original deployment. A key recorded before deployments carried a content digest is answered from the source it retained, and a key whose retained source has since been pruned returns `409 Conflict` as unverifiable rather than being treated as a match.
+
+The lifecycle is `queued` → `validating` → optional `building` → optional `checking` → `activating` → `succeeded`. Any active stage can become `failed` or `cancelled`. The deployment detail includes ordered validation, build, check, and activation steps with bounded logs, errors, and timings. A successful response includes the automation, source content hash, immutable revision, and `provenance`: the signed artifact digest, effective digest-pinned images or resolved tool environment, signature algorithm, public key, and installation signing-key fingerprint. Revision activation, provenance persistence, and the transition to `succeeded` commit in the same database transaction.
 
 `GET /api/v1/deployments` returns newest first and accepts `automation`, `status`, `limit`, and opaque `cursor` filters. When more history exists, the response includes `X-Werkt-Next-Cursor` and a relative `Link` with `rel="next"`. Agents should poll the resource named by `Location` until `succeeded`, `failed`, or `cancelled`; the CLI implements this contract:
 
@@ -94,7 +104,21 @@ werkt deployment get dep_...
 
 `POST /api/v1/deployments/{id}/cancel` is safe only for nonterminal work. `POST /api/v1/deployments/{id}/retry` requires `Idempotency-Key`, returns a new deployment linked by `retryOf`, and rejects successful or active jobs. A pruned source returns `409 Conflict` rather than silently accepting a retry that cannot run.
 
-Package intake is streamed and bounded. Werkt rejects traversal paths, links, special files, duplicate case-insensitive names, the reserved `.werkt` metadata directory, excessive entries, and compressed or expanded bodies over the configured limits before any build runs. Husker deployments additionally reject `runtime.image` or `runtime.buildImage` values that are not immutable `name@sha256:<digest>` OCI references.
+### Deployments and pending approvals
+
+An approval can be answered only while the revision that opened it is active (see [Approvals](#approvals)), so activating a new revision would leave every pending approval unanswerable until it expires. Activation therefore refuses while the automation has a pending, unexpired approval on its active revision: the deployment fails, and its `error` names each approval with its title and expiry. Redeploying the active revision (unchanged content) is never refused, and resolved or expired approvals never block.
+
+Answer the approvals and retry, or decide they can be abandoned and retry with the override:
+
+```bash
+werkt deployment retry dep_... -strand-approvals
+```
+
+The CLI flag sends `X-Werkt-Strand-Approvals: true` on `POST /api/v1/deployments/{id}/retry`; the header accepts only `true` or `false`, and anything else returns `400`. The override is recorded on the deployment as `strandApprovals` and, when it strands anything, in the `automation.deployed` audit event as `strandedApprovals`. An idempotency key belongs to one answer: reusing a key with the other value returns `409 idempotency_conflict`, which is why the CLI's default key for an override retry is `retry-ID-strand`.
+
+Rollback is not guarded: it is the recovery path and must not be blocked by the requests it may strand. An approval requested by a run that finishes after the activation is opened on the revision that run started on, so it is unanswerable from the start; drain running work before deploying when that matters.
+
+Package intake is streamed and bounded. Werkt rejects traversal paths, links, special files, duplicate case-insensitive names, the reserved `.werkt` metadata directory, excessive entries, and compressed or expanded bodies over the configured limits before any build runs. A Husker manifest may request exact versions through `runtime.tools`, or use `runtime.image` and `runtime.buildImage` as digest-pinned OCI escape hatches. Tools and image fields are mutually exclusive.
 
 ## Retention plans
 
@@ -166,7 +190,9 @@ the request, atomically records actor attribution and the decision, and queues
 an `approval` continuation pinned to the reviewed revision. A resolved or
 expired request, or an automation whose active revision changed during review,
 returns `409` without queueing work. An idempotent replay returns the original
-decision and run.
+decision and run. A deployment that would change the active revision while an
+approval is pending is refused for this reason; see
+[Deployments and pending approvals](#deployments-and-pending-approvals).
 
 ## Runs and audit history
 

@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -18,12 +20,14 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/robfig/cron/v3"
 	"github.com/rvben/werkt/internal/domain"
+	provenancepkg "github.com/rvben/werkt/internal/provenance"
 )
 
 var (
 	ErrRunLeaseLost                  = errors.New("run lease ownership was lost")
 	ErrDeploymentLeaseLost           = errors.New("deployment lease ownership was lost")
 	ErrDeploymentIdempotencyConflict = errors.New("deployment idempotency key was already used for another package")
+	ErrDeploymentContentUnverifiable = errors.New("deployment idempotency key predates content digests and the package it recorded is no longer readable")
 	ErrDeploymentNotRetryable        = errors.New("deployment is not failed or cancelled")
 	ErrDeploymentSourceUnavailable   = errors.New("deployment source is unavailable")
 	ErrDeploymentNotCancellable      = errors.New("deployment is already terminal")
@@ -46,13 +50,101 @@ var (
 	ErrApprovalResolved              = errors.New("approval is already resolved")
 	ErrApprovalExpired               = errors.New("approval has expired")
 	ErrApprovalInvalidResponse       = errors.New("approval response is invalid")
+	ErrNotificationLeaseLost         = errors.New("notification delivery lease ownership was lost")
+	ErrPendingApprovals              = errors.New("automation has pending approvals that a new revision would strand")
 )
+
+// PendingApproval names an approval that activating a new revision would make
+// unanswerable.
+type PendingApproval struct {
+	ID        string    `json:"id"`
+	Title     string    `json:"title"`
+	ExpiresAt time.Time `json:"expiresAt"`
+}
+
+// PendingApprovalsError refuses an activation that would strand approvals. An
+// approval is answered only while the revision that opened it is active, so a
+// new active revision leaves each one pending until it expires.
+type PendingApprovalsError struct {
+	AutomationID   string
+	ActiveRevision string
+	NewRevision    string
+	Approvals      []PendingApproval
+}
+
+func (e *PendingApprovalsError) Error() string {
+	names := make([]string, 0, len(e.Approvals))
+	for _, approval := range e.Approvals {
+		names = append(names, fmt.Sprintf("%s (%q, expires %s)", approval.ID, approval.Title, approval.ExpiresAt.UTC().Format(time.RFC3339)))
+	}
+	return fmt.Sprintf(
+		"%s has %d pending approval(s) on %s that activating %s would make unanswerable: %s; answer them and retry the deployment, or retry it with strand approvals set to activate anyway",
+		e.AutomationID, len(e.Approvals), e.ActiveRevision, e.NewRevision, strings.Join(names, ", "),
+	)
+}
+
+func (e *PendingApprovalsError) Is(target error) bool { return target == ErrPendingApprovals }
+
+// guardPendingApprovals refuses to replace the active revision while approvals
+// opened on it are still answerable, unless the deployment records the
+// operator's decision to strand them. Redeploying the active revision changes
+// nothing an approval depends on and always passes. The automation row is
+// locked so a run cannot open a new approval between this check and the
+// activation; CompleteRun takes the matching shared lock. It returns the IDs of
+// approvals the deployment strands, for the audit record.
+func guardPendingApprovals(ctx context.Context, tx pgx.Tx, automationID, revisionID, deploymentID string) ([]string, error) {
+	var active string
+	err := tx.QueryRow(ctx, `SELECT COALESCE(active_revision_id, '') FROM automations WHERE id = $1 FOR UPDATE`, automationID).Scan(&active)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("lock automation: %w", err)
+	}
+	if active == "" || active == revisionID {
+		return nil, nil
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT id, title, expires_at FROM approvals
+		WHERE automation_id = $1 AND revision_id = $2 AND status = 'pending' AND expires_at > now()
+		ORDER BY created_at, id`, automationID, active)
+	if err != nil {
+		return nil, fmt.Errorf("list pending approvals: %w", err)
+	}
+	pending, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (PendingApproval, error) {
+		var value PendingApproval
+		return value, row.Scan(&value.ID, &value.Title, &value.ExpiresAt)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list pending approvals: %w", err)
+	}
+	if len(pending) == 0 {
+		return nil, nil
+	}
+	strand := false
+	if deploymentID != "" {
+		if err := tx.QueryRow(ctx, `SELECT strand_approvals FROM deployments WHERE id = $1`, deploymentID).Scan(&strand); err != nil {
+			return nil, fmt.Errorf("read deployment approval override: %w", err)
+		}
+	}
+	if !strand {
+		return nil, &PendingApprovalsError{AutomationID: automationID, ActiveRevision: active, NewRevision: revisionID, Approvals: pending}
+	}
+	ids := make([]string, 0, len(pending))
+	for _, approval := range pending {
+		ids = append(ids, approval.ID)
+	}
+	return ids, nil
+}
 
 //go:embed migrations/*.sql
 var migrationFiles embed.FS
 
 type Store struct {
 	pool *pgxpool.Pool
+	// dataDir is the root every recorded storage location is relative to. See
+	// paths.go for why the store, rather than each caller, owns the join.
+	dataDir string
 }
 
 type AutomationSummary struct {
@@ -139,7 +231,19 @@ type TriggerIngressPolicy struct {
 	Config json.RawMessage
 }
 
-func Open(ctx context.Context, databaseURL string) (*Store, error) {
+// Open connects the control plane to its database and binds it to the data
+// directory holding artifacts and deployment sources. The directory is
+// required: recorded storage locations are relative to it, and resolving them
+// against an empty string would silently produce paths relative to the process
+// working directory.
+func Open(ctx context.Context, databaseURL, dataDir string) (*Store, error) {
+	if strings.TrimSpace(dataDir) == "" {
+		return nil, errors.New("data directory is required to resolve stored artifact and deployment source locations")
+	}
+	absoluteDataDir, err := filepath.Abs(dataDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve data directory %q: %w", dataDir, err)
+	}
 	pool, err := pgxpool.New(ctx, databaseURL)
 	if err != nil {
 		return nil, fmt.Errorf("create database pool: %w", err)
@@ -148,7 +252,12 @@ func Open(ctx context.Context, databaseURL string) (*Store, error) {
 		pool.Close()
 		return nil, fmt.Errorf("connect to database: %w", err)
 	}
-	return &Store{pool: pool}, nil
+	return &Store{pool: pool, dataDir: absoluteDataDir}, nil
+}
+
+// DataDir reports the directory recorded storage locations resolve against.
+func (s *Store) DataDir() string {
+	return s.dataDir
 }
 
 func (s *Store) Close() {
@@ -222,10 +331,13 @@ func (s *Store) ActivateDeployment(ctx context.Context, deploymentID, workerID s
 }
 
 func (s *Store) deploy(ctx context.Context, value domain.Manifest, contentHash, artifactPath string, provenance domain.ArtifactProvenance, actor, deploymentID, workerID string) (string, error) {
-	if !validSHA256Hex(contentHash) || provenance.Version != 1 || provenance.Algorithm != "ed25519" ||
+	validVersion := provenance.Version == 1 && provenance.ToolEnvironment == nil ||
+		provenance.Version == 2 && provenancepkg.ValidToolEnvironment(provenance.ToolEnvironment)
+	if !validSHA256Hex(contentHash) || !validVersion || provenance.Algorithm != "ed25519" ||
 		!validSHA256Digest(provenance.ArtifactDigest) || !validSHA256Digest(provenance.SigningKeyID) ||
 		provenance.PublicKey == "" || provenance.Signature == "" ||
-		provenance.ContentHash != contentHash || provenance.AutomationID != value.Metadata.Name {
+		provenance.ContentHash != contentHash || provenance.AutomationID != value.Metadata.Name ||
+		!reflect.DeepEqual(provenance.ToolEnvironment, value.Runtime.ResolvedTools) {
 		return "", ErrArtifactProvenanceRequired
 	}
 	manifestJSON, err := json.Marshal(value)
@@ -235,6 +347,10 @@ func (s *Store) deploy(ctx context.Context, value domain.Manifest, contentHash, 
 	labelsJSON, err := json.Marshal(value.Metadata.Labels)
 	if err != nil {
 		return "", fmt.Errorf("encode labels: %w", err)
+	}
+	recordedArtifactPath, err := s.relativeStorageLocation(artifactPath)
+	if err != nil {
+		return "", err
 	}
 	provenanceJSON, err := json.Marshal(provenance)
 	if err != nil {
@@ -247,6 +363,11 @@ func (s *Store) deploy(ctx context.Context, value domain.Manifest, contentHash, 
 		return "", err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
+
+	stranded, err := guardPendingApprovals(ctx, tx, value.Metadata.Name, revisionID, deploymentID)
+	if err != nil {
+		return "", err
+	}
 
 	_, err = tx.Exec(ctx, `
 		INSERT INTO automations (id, project, folder, description, labels)
@@ -267,7 +388,7 @@ func (s *Store) deploy(ctx context.Context, value domain.Manifest, contentHash, 
 		VALUES ($1, $2, $3, $4, $5, $6)
 		ON CONFLICT (automation_id, content_hash) DO UPDATE SET
 			artifact_path = EXCLUDED.artifact_path, provenance = EXCLUDED.provenance`,
-		revisionID, value.Metadata.Name, contentHash, manifestJSON, artifactPath, provenanceJSON)
+		revisionID, value.Metadata.Name, contentHash, manifestJSON, recordedArtifactPath, provenanceJSON)
 	if err != nil {
 		return "", fmt.Errorf("insert revision: %w", err)
 	}
@@ -282,12 +403,16 @@ func (s *Store) deploy(ctx context.Context, value domain.Manifest, contentHash, 
 	if _, err := tx.Exec(ctx, `UPDATE automations SET active_revision_id = $2, updated_at = now() WHERE id = $1`, value.Metadata.Name, revisionID); err != nil {
 		return "", fmt.Errorf("activate revision: %w", err)
 	}
-	if err := insertAuditEvent(ctx, tx, "automation.deployed", value.Metadata.Name, actor, map[string]any{
+	deployedDetails := map[string]any{
 		"revisionId":   revisionID,
 		"contentHash":  contentHash,
 		"deploymentId": deploymentID,
 		"provenance":   provenanceAuditDetails(provenance),
-	}); err != nil {
+	}
+	if len(stranded) > 0 {
+		deployedDetails["strandedApprovals"] = stranded
+	}
+	if err := insertAuditEvent(ctx, tx, "automation.deployed", value.Metadata.Name, actor, deployedDetails); err != nil {
 		return "", fmt.Errorf("audit deployment: %w", err)
 	}
 	if deploymentID != "" {
@@ -342,10 +467,11 @@ func provenanceAuditDetails(value domain.ArtifactProvenance) map[string]any {
 		return nil
 	}
 	return map[string]any{
-		"artifactDigest": value.ArtifactDigest,
-		"signingKeyId":   value.SigningKeyID,
-		"runtimeImage":   value.RuntimeImage,
-		"buildImage":     value.BuildImage,
+		"artifactDigest":  value.ArtifactDigest,
+		"signingKeyId":    value.SigningKeyID,
+		"runtimeImage":    value.RuntimeImage,
+		"buildImage":      value.BuildImage,
+		"toolEnvironment": value.ToolEnvironment,
 	}
 }
 
@@ -626,7 +752,7 @@ func (s *Store) AcquireRun(ctx context.Context, workerID string, leaseDuration t
 	var manifestJSON, eventJSON, stateJSON, provenanceJSON []byte
 	err := s.pool.QueryRow(ctx, `
 		WITH candidate AS (
-			SELECT r.id
+			SELECT r.id, r.automation_id
 			FROM runs r
 			WHERE (
 				(r.status = 'queued' AND r.available_at <= now())
@@ -649,19 +775,21 @@ func (s *Store) AcquireRun(ctx context.Context, workerID string, leaseDuration t
 			UPDATE runs r
 			SET status = 'running', attempt = attempt + 1, lease_owner = $1,
 				lease_expires_at = now() + $2::interval,
-				started_at = COALESCE(started_at, now()), error = ''
+				started_at = COALESCE(started_at, now()), error = '',
+				replay_state = CASE WHEN r.automation_id = $3 THEN COALESCE(snapshot.value, '{}'::jsonb) END,
+				replay_state_version = CASE WHEN r.automation_id = $3 THEN COALESCE(snapshot.version, 0) END
 			FROM candidate
+			LEFT JOIN automation_state snapshot ON snapshot.automation_id = candidate.automation_id
 			WHERE r.id = candidate.id
-			RETURNING r.*
+			RETURNING r.*, snapshot.value AS assigned_state, snapshot.version AS assigned_state_version
 		)
 		SELECT c.id, c.automation_id, c.revision_id, c.event_id, c.status,
 			c.attempt, c.max_attempts, c.created_at, c.started_at, c.finished_at,
 			c.error, c.result, rev.artifact_path, rev.provenance, rev.manifest, e.envelope,
-			COALESCE(state.value, '{}'::jsonb), COALESCE(state.version, 0)
+			COALESCE(c.assigned_state, '{}'::jsonb), COALESCE(c.assigned_state_version, 0)
 		FROM claimed c
 		JOIN revisions rev ON rev.id = c.revision_id
-		JOIN events e ON e.id = c.event_id
-		LEFT JOIN automation_state state ON state.automation_id = c.automation_id`, workerID, leaseDuration.String()).Scan(
+		JOIN events e ON e.id = c.event_id`, workerID, leaseDuration.String(), ReplayAutomationID).Scan(
 		&run.ID, &run.AutomationID, &run.RevisionID, &run.EventID, &run.Status,
 		&run.Attempt, &run.MaxAttempts, &run.CreatedAt, &run.StartedAt, &run.FinishedAt,
 		&run.Error, &run.Result, &run.ArtifactPath, &provenanceJSON, &manifestJSON, &eventJSON,
@@ -670,6 +798,10 @@ func (s *Store) AcquireRun(ctx context.Context, workerID string, leaseDuration t
 		return nil, nil
 	}
 	if err != nil {
+		return nil, err
+	}
+	// The executor runs the automation with this as its working directory.
+	if run.ArtifactPath, err = s.resolveStorageLocation(run.ArtifactPath); err != nil {
 		return nil, err
 	}
 	if err := json.Unmarshal(manifestJSON, &run.Manifest); err != nil {
@@ -708,7 +840,8 @@ func (s *Store) CompleteRun(ctx context.Context, run domain.RunnableRun, workerI
 	defer tx.Rollback(ctx) //nolint:errcheck
 	command, err := tx.Exec(ctx, `
 		UPDATE runs SET status = 'succeeded', logs = $2, result = $3, error = '',
-			finished_at = now(), lease_owner = NULL, lease_expires_at = NULL
+			finished_at = now(), lease_owner = NULL, lease_expires_at = NULL,
+			replay_state = NULL, replay_state_version = NULL
 		WHERE id = $1 AND status = 'running' AND lease_owner = $4`,
 		run.ID, logs, nullableJSON(result), workerID)
 	if err != nil {
@@ -746,13 +879,25 @@ func (s *Store) CompleteRun(ctx context.Context, run domain.RunnableRun, workerI
 	}
 	if control.Approval != nil {
 		approvalID := newID("approval")
-		fields, err := json.Marshal(control.Approval.Fields)
+		// An approval may ask nothing but a decision, and the column holds an
+		// array, which a nil slice would marshal as null instead of.
+		requested := control.Approval.Fields
+		if requested == nil {
+			requested = []domain.ApprovalField{}
+		}
+		fields, err := json.Marshal(requested)
 		if err != nil {
 			return err
 		}
 		actions, err := json.Marshal(control.Approval.Actions)
 		if err != nil {
 			return err
+		}
+		// A deployment holds the automation row exclusively while it checks for
+		// pending approvals and activates, so this lock keeps a new approval
+		// from landing between that check and the activation.
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM automations WHERE id = $1 FOR SHARE`, run.AutomationID); err != nil {
+			return fmt.Errorf("lock automation for approval: %w", err)
 		}
 		command, err := tx.Exec(ctx, `
 			INSERT INTO approvals (id, automation_id, revision_id, requested_by_run_id,
@@ -769,6 +914,54 @@ func (s *Store) CompleteRun(ctx context.Context, run domain.RunnableRun, workerI
 			return errors.New("approval key was already used by this automation")
 		}
 		if err := insertAuditEvent(ctx, tx, "approval.requested", run.AutomationID, "run:"+run.ID, map[string]any{"approvalId": approvalID, "revisionId": run.RevisionID, "key": control.Approval.Key}); err != nil {
+			return err
+		}
+		if err := enqueueNotificationEvent(ctx, tx, "approval.requested", run.AutomationID, approvalID, map[string]any{
+			"approvalId": approvalID, "title": strings.TrimSpace(control.Approval.Title),
+			"description": strings.TrimSpace(control.Approval.Description),
+			"expiresAt":   control.Approval.ExpiresAt,
+		}); err != nil {
+			return err
+		}
+	}
+	for _, notification := range control.Notifications {
+		subjectID := run.ID + ":" + notification.Key
+		payload := map[string]any{
+			"runId": run.ID, "key": notification.Key, "title": notification.Title,
+			"body": notification.Body, "priority": notification.Priority,
+		}
+		if notification.URL != "" {
+			payload["url"] = notification.URL
+		}
+		if notification.URLTitle != "" {
+			payload["urlTitle"] = notification.URLTitle
+		}
+		if err := enqueueNotificationEvent(ctx, tx, "automation.notification", run.AutomationID, subjectID, payload); err != nil {
+			return err
+		}
+		if err := insertAuditEvent(ctx, tx, "notification.requested", run.AutomationID, "run:"+run.ID, map[string]any{
+			"runId": run.ID, "key": notification.Key,
+		}); err != nil {
+			return err
+		}
+	}
+	if err := lockRunCapacityIncident(ctx, tx, run.AutomationID); err != nil {
+		return err
+	}
+	recovered, err := tx.Exec(ctx, `DELETE FROM run_capacity_incidents WHERE automation_id = $1`, run.AutomationID)
+	if err != nil {
+		return err
+	}
+	if recovered.RowsAffected() == 1 {
+		if err := insertAuditEvent(ctx, tx, "run.capacity_recovered", run.AutomationID, "run:"+run.ID, map[string]any{"runId": run.ID}); err != nil {
+			return err
+		}
+		if err := enqueueRecovery(ctx, tx, run.Run, "runner_capacity", 0); err != nil {
+			return err
+		}
+	}
+	if !control.SkipRecovery {
+		if err := recoverRunFailures(ctx, tx, run.Run); err != nil {
 			return err
 		}
 	}
@@ -812,19 +1005,90 @@ func validStateObject(value json.RawMessage) bool {
 }
 
 func (s *Store) FailRun(ctx context.Context, run domain.Run, workerID, logs string, runErr error) error {
-	status := domain.RunFailed
-	availableAt := time.Now()
-	finishedAt := any(time.Now())
-	if run.Attempt < run.MaxAttempts {
-		status = domain.RunQueued
-		availableAt = time.Now().Add(retryDelay(run.Attempt))
-		finishedAt = nil
+	capacity := errors.Is(runErr, domain.ErrRunnerCapacity)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
 	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	status := domain.RunFailed
+	if capacity {
+		status, run.Attempt, err = recordRunCapacityDenial(ctx, tx, run.ID, workerID, logs, runErr.Error())
+		if err != nil {
+			return err
+		}
+	} else {
+		var delay time.Duration
+		if run.Attempt < run.MaxAttempts && !errors.Is(runErr, domain.ErrUpstreamAuthentication) {
+			status = domain.RunQueued
+			delay = retryDelay(run.Attempt)
+		}
+		command, err := tx.Exec(ctx, `
+			UPDATE runs SET status = $2, logs = $3, error = $4, available_at = now() + $5::interval,
+				finished_at = CASE WHEN $2 = 'failed' THEN now() END,
+				lease_owner = NULL, lease_expires_at = NULL
+			WHERE id = $1 AND status = 'running' AND lease_owner = $6`,
+			run.ID, status, logs, runErr.Error(), delay.String(), workerID)
+		if err != nil {
+			return err
+		}
+		if command.RowsAffected() != 1 {
+			return ErrRunLeaseLost
+		}
+	}
+	if status == domain.RunFailed {
+		details := map[string]any{
+			"runId": run.ID, "attempts": run.Attempt,
+		}
+		notify := true
+		if capacity {
+			details["reason"] = "runner_capacity"
+			if err := lockRunCapacityIncident(ctx, tx, run.AutomationID); err != nil {
+				return err
+			}
+			opened, err := tx.Exec(ctx, `INSERT INTO run_capacity_incidents (automation_id) VALUES ($1) ON CONFLICT DO NOTHING`, run.AutomationID)
+			if err != nil {
+				return err
+			}
+			notify = opened.RowsAffected() == 1
+		} else {
+			reason := runFailureReason(runErr)
+			details["reason"] = reason
+			notify, err = recordRunFailure(ctx, tx, run, reason)
+			if err != nil {
+				return err
+			}
+		}
+		if notify {
+			if err := enqueueNotificationEvent(ctx, tx, "run.failed", run.AutomationID, run.ID, details); err != nil {
+				return err
+			}
+		}
+		if err := insertAuditEvent(ctx, tx, "run.failed", run.AutomationID, "run:"+run.ID, details); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+func lockRunCapacityIncident(ctx context.Context, tx pgx.Tx, automationID string) error {
+	// Serialize opening and recovering one incident, including when it has no row yet.
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('run-capacity:' || $1, 0))`, automationID)
+	return err
+}
+
+// ReleaseRun hands a run the worker could not finish back to the queue for
+// immediate pickup, as when the control plane stops mid-run. The attempt was
+// interrupted rather than failed, so the run is picked up again even when it
+// has no retries left. The next acquire still numbers a new attempt, which
+// keeps VM names unique and counts toward the retry limit as a reclaimed lease
+// does.
+func (s *Store) ReleaseRun(ctx context.Context, run domain.Run, workerID, logs, reason string) error {
 	command, err := s.pool.Exec(ctx, `
-		UPDATE runs SET status = $2, logs = $3, error = $4, available_at = $5,
-			finished_at = $6, lease_owner = NULL, lease_expires_at = NULL
-		WHERE id = $1 AND status = 'running' AND lease_owner = $7`,
-		run.ID, status, logs, runErr.Error(), availableAt, finishedAt, workerID)
+		UPDATE runs SET status = 'queued', logs = $3, error = $4, available_at = now(),
+			lease_owner = NULL, lease_expires_at = NULL
+		WHERE id = $1 AND status = 'running' AND lease_owner = $2`,
+		run.ID, workerID, logs, reason)
 	if err != nil {
 		return err
 	}
@@ -986,6 +1250,9 @@ func (s *Store) GetRevisionArtifact(ctx context.Context, automationID, revisionI
 	if value.Path == "" {
 		return RevisionArtifact{}, ErrRevisionArtifactUnavailable
 	}
+	if value.Path, err = s.resolveStorageLocation(value.Path); err != nil {
+		return RevisionArtifact{}, err
+	}
 	if err := json.Unmarshal(manifestJSON, &value.Manifest); err != nil {
 		return RevisionArtifact{}, err
 	}
@@ -1008,6 +1275,9 @@ func (s *Store) ListRevisionArtifacts(ctx context.Context) ([]RevisionArtifact, 
 		var value RevisionArtifact
 		var manifestJSON, provenanceJSON []byte
 		if err := rows.Scan(&value.AutomationID, &value.RevisionID, &value.ContentHash, &value.Path, &manifestJSON, &provenanceJSON); err != nil {
+			return nil, err
+		}
+		if value.Path, err = s.resolveStorageLocation(value.Path); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal(manifestJSON, &value.Manifest); err != nil {
@@ -1260,23 +1530,111 @@ func (s *Store) EnqueueManualRun(ctx context.Context, automationID, externalID, 
 	return runID, true, nil
 }
 
-func (s *Store) CreateDeployment(ctx context.Context, deploymentID, idempotencyKey, packageDigest, sourcePath, actor string) (domain.Deployment, bool, error) {
-	command, err := s.pool.Exec(ctx, `
-		INSERT INTO deployments (id, idempotency_key, package_digest, source_path, status, actor)
-		VALUES ($1, $2, $3, $4, $5, $6)
-		ON CONFLICT (idempotency_key) DO NOTHING`,
-		deploymentID, idempotencyKey, packageDigest, sourcePath, domain.DeploymentQueued, actor)
+func (s *Store) CreateDeployment(ctx context.Context, deploymentID, idempotencyKey, packageDigest, contentDigest, sourcePath, actor string) (domain.Deployment, bool, error) {
+	recordedSourcePath, err := s.relativeStorageLocation(sourcePath)
 	if err != nil {
 		return domain.Deployment{}, false, err
+	}
+	command, err := s.pool.Exec(ctx, `
+		INSERT INTO deployments (id, idempotency_key, package_digest, content_digest, source_path, status, actor)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		ON CONFLICT (idempotency_key) DO NOTHING`,
+		deploymentID, idempotencyKey, packageDigest, contentDigest, recordedSourcePath,
+		domain.DeploymentQueued, actor)
+	if err != nil {
+		return domain.Deployment{}, false, err
+	}
+	if command.RowsAffected() != 1 {
+		recorded, err := s.deploymentContentDigest(ctx, idempotencyKey)
+		if err != nil {
+			return domain.Deployment{}, false, err
+		}
+		if recorded != contentDigest {
+			return domain.Deployment{}, false, ErrDeploymentIdempotencyConflict
+		}
 	}
 	value, err := s.getDeploymentByIdempotencyKey(ctx, idempotencyKey)
 	if err != nil {
 		return domain.Deployment{}, false, err
 	}
-	if value.PackageDigest != packageDigest {
-		return domain.Deployment{}, false, ErrDeploymentIdempotencyConflict
+	if command.RowsAffected() == 1 {
+		return value, true, nil
 	}
-	return value, command.RowsAffected() == 1, nil
+	if value.Status == domain.DeploymentFailed || value.Status == domain.DeploymentCancelled {
+		retry, found, err := s.liveRetryOf(ctx, value.ID)
+		if err != nil {
+			return domain.Deployment{}, false, err
+		}
+		if found {
+			return retry, false, nil
+		}
+	}
+	return value, false, nil
+}
+
+// liveRetryOf finds what became of a failed or cancelled deployment after it
+// was retried. A retry deploys the same package as the deployment it repeats,
+// so a replay of the original key is answered by the retry: the newest one that
+// succeeded, else the newest one still under way. Retries of retries count,
+// since each repeats the same package. Failed and cancelled retries are passed
+// over; when nothing else is left the caller reports the original as it is.
+func (s *Store) liveRetryOf(ctx context.Context, deploymentID string) (domain.Deployment, bool, error) {
+	var value domain.Deployment
+	err := scanDeployment(s.pool.QueryRow(ctx, `
+		WITH RECURSIVE chain AS (
+			SELECT id FROM deployments WHERE retry_of = $1
+			UNION
+			SELECT d.id FROM deployments d JOIN chain c ON d.retry_of = c.id
+		)
+		SELECT d.id, d.status, d.automation_id, d.package_digest, d.content_digest, d.content_hash,
+			COALESCE(d.revision_id, ''), COALESCE(d.retry_of, ''), d.actor, d.error, d.provenance,
+			d.created_at, d.updated_at, d.started_at, d.finished_at, d.cancel_requested_at, d.strand_approvals
+		FROM deployments d JOIN chain c ON d.id = c.id
+		WHERE d.status NOT IN ($2, $3)
+		ORDER BY (d.status = $4) DESC, d.created_at DESC, d.id DESC
+		LIMIT 1`,
+		deploymentID, domain.DeploymentFailed, domain.DeploymentCancelled, domain.DeploymentSucceeded), &value)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.Deployment{}, false, nil
+	}
+	if err != nil {
+		return domain.Deployment{}, false, err
+	}
+	return value, true, nil
+}
+
+// deploymentContentDigest reports the package content already recorded under an
+// idempotency key. Rows written before deployments carried a content digest are
+// digested from the source tree they kept and the answer is stored, so a key
+// stays usable across the upgrade. A row whose source is gone is unverifiable
+// rather than equal: the package it named cannot be compared to anything.
+func (s *Store) deploymentContentDigest(ctx context.Context, idempotencyKey string) (string, error) {
+	var recorded, sourcePath string
+	if err := s.pool.QueryRow(ctx, `
+		SELECT content_digest, source_path FROM deployments WHERE idempotency_key = $1`,
+		idempotencyKey).Scan(&recorded, &sourcePath); err != nil {
+		return "", err
+	}
+	if recorded != "" {
+		return recorded, nil
+	}
+	if sourcePath == "" {
+		return "", ErrDeploymentContentUnverifiable
+	}
+	resolvedSourcePath, err := s.resolveStorageLocation(sourcePath)
+	if err != nil {
+		return "", err
+	}
+	digest, err := provenancepkg.DigestDirectory(resolvedSourcePath)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", ErrDeploymentContentUnverifiable, err)
+	}
+	if _, err := s.pool.Exec(ctx, `
+		UPDATE deployments SET content_digest = $2
+		WHERE idempotency_key = $1 AND content_digest = ''`, idempotencyKey, digest); err != nil {
+		return "", err
+	}
+	return digest, nil
 }
 
 func (s *Store) ListDeploymentsFiltered(ctx context.Context, automationID, status string, limit int) ([]domain.Deployment, error) {
@@ -1284,9 +1642,9 @@ func (s *Store) ListDeploymentsFiltered(ctx context.Context, automationID, statu
 		limit = 100
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, status, automation_id, package_digest, content_hash,
+		SELECT id, status, automation_id, package_digest, content_digest, content_hash,
 			COALESCE(revision_id, ''), COALESCE(retry_of, ''), actor, error, provenance,
-			created_at, updated_at, started_at, finished_at, cancel_requested_at
+			created_at, updated_at, started_at, finished_at, cancel_requested_at, strand_approvals
 		FROM deployments
 		WHERE ($1 = '' OR automation_id = $1) AND ($2 = '' OR status = $2)
 		ORDER BY created_at DESC, id DESC LIMIT $3`, automationID, status, limit)
@@ -1310,9 +1668,9 @@ func (s *Store) ListDeploymentsPage(ctx context.Context, automationID, status st
 		limit = 101
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, status, automation_id, package_digest, content_hash,
+		SELECT id, status, automation_id, package_digest, content_digest, content_hash,
 			COALESCE(revision_id, ''), COALESCE(retry_of, ''), actor, error, provenance,
-			created_at, updated_at, started_at, finished_at, cancel_requested_at
+			created_at, updated_at, started_at, finished_at, cancel_requested_at, strand_approvals
 		FROM deployments
 		WHERE ($1 = '' OR automation_id = $1) AND ($2 = '' OR status = $2)
 			AND ($3 = '' OR (created_at, id) < ($4, $3))
@@ -1335,9 +1693,9 @@ func (s *Store) ListDeploymentsPage(ctx context.Context, automationID, status st
 func (s *Store) GetDeployment(ctx context.Context, deploymentID string) (domain.Deployment, error) {
 	var value domain.Deployment
 	err := scanDeployment(s.pool.QueryRow(ctx, `
-		SELECT id, status, automation_id, package_digest, content_hash,
+		SELECT id, status, automation_id, package_digest, content_digest, content_hash,
 			COALESCE(revision_id, ''), COALESCE(retry_of, ''), actor, error, provenance,
-			created_at, updated_at, started_at, finished_at, cancel_requested_at
+			created_at, updated_at, started_at, finished_at, cancel_requested_at, strand_approvals
 		FROM deployments WHERE id = $1`, deploymentID), &value)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.Deployment{}, ErrDeploymentNotFound
@@ -1366,9 +1724,9 @@ func (s *Store) GetDeployment(ctx context.Context, deploymentID string) (domain.
 func (s *Store) getDeploymentByIdempotencyKey(ctx context.Context, idempotencyKey string) (domain.Deployment, error) {
 	var value domain.Deployment
 	err := scanDeployment(s.pool.QueryRow(ctx, `
-		SELECT id, status, automation_id, package_digest, content_hash,
+		SELECT id, status, automation_id, package_digest, content_digest, content_hash,
 			COALESCE(revision_id, ''), COALESCE(retry_of, ''), actor, error, provenance,
-			created_at, updated_at, started_at, finished_at, cancel_requested_at
+			created_at, updated_at, started_at, finished_at, cancel_requested_at, strand_approvals
 		FROM deployments WHERE idempotency_key = $1`, idempotencyKey), &value)
 	return value, err
 }
@@ -1392,19 +1750,23 @@ func (s *Store) AcquireDeployment(ctx context.Context, workerID string, leaseDur
 			FROM candidate WHERE d.id = candidate.id
 			RETURNING d.*
 		)
-		SELECT id, status, automation_id, package_digest, content_hash,
+		SELECT id, status, automation_id, package_digest, content_digest, content_hash,
 			COALESCE(revision_id, ''), COALESCE(retry_of, ''), actor, error, provenance,
-			created_at, updated_at, started_at, finished_at, cancel_requested_at,
+			created_at, updated_at, started_at, finished_at, cancel_requested_at, strand_approvals,
 			source_path
 		FROM claimed`, workerID, leaseDuration.String(), domain.DeploymentQueued,
 		domain.DeploymentValidating, domain.DeploymentBuilding, domain.DeploymentChecking, domain.DeploymentActivating).Scan(
-		&value.ID, &value.Status, &value.AutomationID, &value.PackageDigest, &value.ContentHash,
+		&value.ID, &value.Status, &value.AutomationID, &value.PackageDigest, &value.ContentDigest, &value.ContentHash,
 		&value.RevisionID, &value.RetryOf, &value.Actor, &value.Error, &provenanceJSON, &value.CreatedAt, &value.UpdatedAt,
-		&value.StartedAt, &value.FinishedAt, &value.CancelRequestedAt, &value.SourcePath)
+		&value.StartedAt, &value.FinishedAt, &value.CancelRequestedAt, &value.StrandApprovals, &value.SourcePath)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
+		return nil, err
+	}
+	// The deployment worker builds the artifact from this directory.
+	if value.SourcePath, err = s.resolveStorageLocation(value.SourcePath); err != nil {
 		return nil, err
 	}
 	if err := setDeploymentProvenance(&value.Deployment, provenanceJSON); err != nil {
@@ -1624,9 +1986,12 @@ func (s *Store) CompleteDeploymentCancellation(ctx context.Context, deploymentID
 	return tx.Commit(ctx)
 }
 
-func (s *Store) RetryDeployment(ctx context.Context, originalID, deploymentID, idempotencyKey, actor string) (domain.Deployment, bool, error) {
+// RetryDeployment queues another attempt at a failed or cancelled deployment.
+// strandApprovals records the operator's decision to activate even though
+// pending approvals on the active revision would become unanswerable.
+func (s *Store) RetryDeployment(ctx context.Context, originalID, deploymentID, idempotencyKey, actor string, strandApprovals bool) (domain.Deployment, bool, error) {
 	if existing, err := s.getDeploymentByIdempotencyKey(ctx, idempotencyKey); err == nil {
-		if existing.RetryOf != originalID {
+		if existing.RetryOf != originalID || existing.StrandApprovals != strandApprovals {
 			return domain.Deployment{}, false, ErrDeploymentIdempotencyConflict
 		}
 		return existing, false, nil
@@ -1642,17 +2007,21 @@ func (s *Store) RetryDeployment(ctx context.Context, originalID, deploymentID, i
 	if originalStatus != domain.DeploymentFailed && originalStatus != domain.DeploymentCancelled {
 		return domain.Deployment{}, false, ErrDeploymentNotRetryable
 	}
-	if info, err := os.Stat(sourcePath); err != nil || !info.IsDir() {
+	resolvedSourcePath, err := s.resolveStorageLocation(sourcePath)
+	if err != nil {
+		return domain.Deployment{}, false, err
+	}
+	if info, err := os.Stat(resolvedSourcePath); err != nil || !info.IsDir() {
 		return domain.Deployment{}, false, ErrDeploymentSourceUnavailable
 	}
 	command, err := s.pool.Exec(ctx, `
-		INSERT INTO deployments (id, idempotency_key, package_digest, source_path, status, actor, retry_of)
-		SELECT $2, $3, package_digest, source_path, $4, $5, id
+		INSERT INTO deployments (id, idempotency_key, package_digest, content_digest, source_path, status, actor, retry_of, strand_approvals)
+		SELECT $2, $3, package_digest, content_digest, source_path, $4, $5, id, $8
 		FROM deployments
 		WHERE id = $1 AND status IN ($6, $7) AND source_path <> ''
 		ON CONFLICT (idempotency_key) DO NOTHING`,
 		originalID, deploymentID, idempotencyKey, domain.DeploymentQueued, actor,
-		domain.DeploymentFailed, domain.DeploymentCancelled)
+		domain.DeploymentFailed, domain.DeploymentCancelled, strandApprovals)
 	if err != nil {
 		return domain.Deployment{}, false, err
 	}
@@ -1660,7 +2029,7 @@ func (s *Store) RetryDeployment(ctx context.Context, originalID, deploymentID, i
 	if err != nil {
 		return domain.Deployment{}, false, err
 	}
-	if value.RetryOf != originalID {
+	if value.RetryOf != originalID || value.StrandApprovals != strandApprovals {
 		return domain.Deployment{}, false, ErrDeploymentIdempotencyConflict
 	}
 	return value, command.RowsAffected() == 1, nil
@@ -1712,9 +2081,9 @@ type rowScanner interface {
 func scanDeployment(row rowScanner, value *domain.Deployment) error {
 	var provenanceJSON []byte
 	if err := row.Scan(&value.ID, &value.Status, &value.AutomationID, &value.PackageDigest,
-		&value.ContentHash, &value.RevisionID, &value.RetryOf, &value.Actor, &value.Error,
+		&value.ContentDigest, &value.ContentHash, &value.RevisionID, &value.RetryOf, &value.Actor, &value.Error,
 		&provenanceJSON, &value.CreatedAt, &value.UpdatedAt, &value.StartedAt, &value.FinishedAt,
-		&value.CancelRequestedAt); err != nil {
+		&value.CancelRequestedAt, &value.StrandApprovals); err != nil {
 		return err
 	}
 	return setDeploymentProvenance(value, provenanceJSON)

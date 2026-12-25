@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/rvben/werkt/internal/authoring"
 	"github.com/rvben/werkt/internal/buildinfo"
 	"github.com/rvben/werkt/internal/config"
 	"github.com/rvben/werkt/internal/database"
@@ -22,6 +23,7 @@ import (
 	"github.com/rvben/werkt/internal/httpapi"
 	"github.com/rvben/werkt/internal/managementclient"
 	"github.com/rvben/werkt/internal/manifest"
+	"github.com/rvben/werkt/internal/notification"
 	"github.com/rvben/werkt/internal/packageio"
 	"github.com/rvben/werkt/internal/provenance"
 	"github.com/rvben/werkt/internal/runner"
@@ -42,6 +44,8 @@ func run(arguments []string) error {
 		return errors.New("a command is required")
 	}
 	switch arguments[0] {
+	case "draft":
+		return draftCommand(arguments[1:])
 	case "validate":
 		return validate(arguments[1:])
 	case "deploy":
@@ -54,6 +58,8 @@ func run(arguments []string) error {
 		return retentionCommand(arguments[1:])
 	case "secret":
 		return secretCommand(arguments[1:])
+	case "notification":
+		return notificationCommand(arguments[1:])
 	case "recovery":
 		return recoveryCommand(arguments[1:])
 	case "serve":
@@ -61,6 +67,9 @@ func run(arguments []string) error {
 	case "automations":
 		return listAutomations(arguments[1:])
 	case "runs":
+		if len(arguments) > 1 && arguments[1] == "replay" {
+			return replayRun(arguments[2:])
+		}
 		return listRuns(arguments[1:])
 	case "version":
 		fmt.Println(version())
@@ -72,6 +81,76 @@ func run(arguments []string) error {
 		usage()
 		return fmt.Errorf("unknown command %q", arguments[0])
 	}
+}
+
+func draftCommand(arguments []string) error {
+	flags := flag.NewFlagSet("draft", flag.ContinueOnError)
+	name := flags.String("name", "", "required automation name override")
+	project := flags.String("project", "drafts", "manifest project")
+	folder := flags.String("folder", "", "optional manifest folder")
+	output := flags.String("output", "", "destination directory (defaults to the generated name)")
+	timezone := flags.String("timezone", "UTC", "default IANA timezone for inferred schedules")
+	modelDefault := os.Getenv("WERKT_DRAFT_MODEL")
+	if modelDefault == "" {
+		modelDefault = authoring.DefaultModel
+	}
+	model := flags.String("model", modelDefault, "TypeSafe System One model used for drafting")
+	apiBaseDefault := os.Getenv("WERKT_DRAFT_API_BASE")
+	if apiBaseDefault == "" {
+		apiBaseDefault = authoring.DefaultAPIBase
+	}
+	apiBase := flags.String("api-base", apiBaseDefault, "TypeSafe System One API base URL")
+	if err := flags.Parse(arguments); err != nil {
+		return err
+	}
+	apiKey := os.Getenv("TYPESAFE_API_KEY")
+	if !authoring.Enabled(apiKey) {
+		return authoring.ErrDisabled
+	}
+	intent, err := draftIntent(flags.Args(), os.Stdin)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	draft, err := (authoring.Client{APIBase: *apiBase, APIKey: apiKey, Model: *model}).Generate(ctx, intent, *name, *timezone)
+	if err != nil {
+		return err
+	}
+	destination := *output
+	if destination == "" {
+		destination = draft.Name
+	}
+	result, err := authoring.WritePackage(draft, authoring.PackageOptions{
+		OutputDirectory: destination, Project: *project, Folder: *folder,
+		Model: *model, IntentDigest: authoring.IntentDigest(intent),
+	})
+	if err != nil {
+		return err
+	}
+	return printJSON(result)
+}
+
+func draftIntent(arguments []string, input io.Reader) (string, error) {
+	if len(arguments) > 0 {
+		value := strings.TrimSpace(strings.Join(arguments, " "))
+		if value == "" {
+			return "", errors.New("automation intent is required")
+		}
+		return value, nil
+	}
+	contents, err := io.ReadAll(io.LimitReader(input, authoring.MaxIntentBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if len(contents) > authoring.MaxIntentBytes {
+		return "", fmt.Errorf("automation intent exceeds %d bytes", authoring.MaxIntentBytes)
+	}
+	value := strings.TrimSpace(string(contents))
+	if value == "" {
+		return "", errors.New("usage: werkt draft [flags] INTENT (or pipe the intent on stdin)")
+	}
+	return value, nil
 }
 
 func validate(arguments []string) error {
@@ -181,12 +260,19 @@ func deploymentCommand(arguments []string) error {
 		return printJSON(value)
 	case "retry":
 		flags := flag.NewFlagSet("deployment retry", flag.ContinueOnError)
-		idempotencyKey := flags.String("idempotency-key", "retry-"+deploymentID, "retry replay key")
+		idempotencyKey := flags.String("idempotency-key", "", "retry replay key (default retry-ID, or retry-ID-strand with -strand-approvals)")
 		wait := flags.Bool("wait", true, "wait for validation, checks, and activation")
+		strandApprovals := flags.Bool("strand-approvals", false, "activate even though pending approvals on the active revision become unanswerable")
 		if err := flags.Parse(arguments[2:]); err != nil {
 			return err
 		}
-		value, _, err := client.RetryDeployment(ctx, deploymentID, *idempotencyKey, "cli")
+		if *idempotencyKey == "" {
+			*idempotencyKey = "retry-" + deploymentID
+			if *strandApprovals {
+				*idempotencyKey += "-strand"
+			}
+		}
+		value, _, err := client.RetryDeployment(ctx, deploymentID, *idempotencyKey, "cli", *strandApprovals)
 		if err != nil {
 			return err
 		}
@@ -364,6 +450,34 @@ func secretCommand(arguments []string) error {
 	}
 }
 
+func notificationCommand(arguments []string) error {
+	if len(arguments) == 0 || (arguments[0] == "test" && len(arguments) != 1) || (arguments[0] == "resend-approval" && len(arguments) != 2) {
+		return errors.New("usage: werkt notification test | resend-approval APPROVAL_ID")
+	}
+	if arguments[0] != "test" && arguments[0] != "resend-approval" {
+		return fmt.Errorf("unknown notification command %q", arguments[0])
+	}
+	configuration := config.Load()
+	ctx, cancel := context.WithTimeout(context.Background(), configuration.DeployTimeout)
+	defer cancel()
+	store, err := openStore(ctx, configuration)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	var eventID string
+	switch arguments[0] {
+	case "test":
+		eventID, err = store.EnqueueNotificationTest(ctx, "cli")
+	case "resend-approval":
+		eventID, err = store.ResendPendingApprovalNotification(ctx, arguments[1], "cli")
+	}
+	if err != nil {
+		return err
+	}
+	return printJSON(map[string]any{"eventId": eventID, "status": "queued"})
+}
+
 func recoveryCommand(arguments []string) error {
 	if len(arguments) != 1 || arguments[0] != "verify" {
 		return errors.New("usage: werkt recovery verify")
@@ -424,6 +538,10 @@ func serve(arguments []string) error {
 	if err != nil {
 		return fmt.Errorf("configure secret vault: %w", err)
 	}
+	notificationConfig, err := notification.Load(configuration.NotificationsFile, configuration.NotificationsJSON)
+	if err != nil {
+		return fmt.Errorf("configure notifications: %w", err)
+	}
 	custodian := service.NewArtifactCustodian(store, attestor)
 	adopted, err := custodian.AdoptLegacy(ctx)
 	if err != nil {
@@ -438,24 +556,21 @@ func serve(arguments []string) error {
 		return err
 	}
 	executor = runner.NewVerifyingExecutor(executor, attestor)
-	hostname, _ := os.Hostname()
-	for index := range *workers {
-		workerID := fmt.Sprintf("%s-%d-%d", hostname, os.Getpid(), index)
-		go service.NewWorker(store, executor, workerID, configuration.WorkerPoll).Run(ctx)
-	}
 	builder, err := newBuilder(configuration)
 	if err != nil {
 		return err
 	}
-	var pinImages func(domain.Manifest) (domain.Manifest, error)
+	var prepareManifest func(context.Context, domain.Manifest) (domain.Manifest, error)
 	if configuration.Executor == "husker" {
-		pinImages = provenance.PinHuskerImages
+		toolPreparer, ok := builder.(interface {
+			PrepareManifest(context.Context, domain.Manifest) (domain.Manifest, error)
+		})
+		if !ok {
+			return errors.New("husker builder does not implement manifest preparation")
+		}
+		prepareManifest = toolPreparer.PrepareManifest
 	}
-	deployer := service.NewDeployer(store, configuration.DataDir, builder, attestor, pinImages)
-	deploymentWorkerID := fmt.Sprintf("%s-%d-deployments", hostname, os.Getpid())
-	go service.NewDeploymentWorker(store, deployer, deploymentWorkerID, configuration.DeploymentPoll).Run(ctx)
-	go service.NewScheduler(store, configuration.SchedulerPoll).Run(ctx)
-	go service.NewNtfyReconciler(store, secretResolver).Run(ctx)
+	deployer := service.NewDeployer(store, configuration.DataDir, builder, attestor, prepareManifest)
 
 	managementTokens := []string{
 		configuration.ManagementToken,
@@ -471,6 +586,10 @@ func serve(arguments []string) error {
 	if configuration.Executor == "process" {
 		slog.Warn("process executor runs deployed build and runtime commands on this host; use husker before accepting untrusted packages")
 	}
+	if needed := drainAllowance(configuration); configuration.ShutdownPeriod <= needed {
+		slog.Warn("shutdown period does not outlast a draining attempt; one still cleaning up when it ends is recovered only when its lease expires",
+			"period", configuration.ShutdownPeriod, "needed", needed)
+	}
 	intake := service.NewDeploymentIntake(store, configuration.DataDir, packageio.Limits{
 		CompressedBytes: configuration.MaxPackageBytes,
 		ExpandedBytes:   configuration.MaxExpandedPackageBytes,
@@ -482,10 +601,12 @@ func serve(arguments []string) error {
 		instance = configuration.ListenAddress
 	}
 	apiOptions := []httpapi.Option{
+		httpapi.WithInvestigationRegistry(store),
 		httpapi.WithDeploymentIntake(intake),
 		httpapi.WithRetentionManager(retention),
 		httpapi.WithArtifactVerifier(custodian),
 		httpapi.WithOperatorScope(configuration.Environment, instance),
+		httpapi.WithAuthoringEnabled(authoring.Enabled(os.Getenv("TYPESAFE_API_KEY"))),
 		httpapi.WithScopedManagementToken(configuration.ManagementReadToken, httpapi.ScopeRead),
 		httpapi.WithScopedManagementToken(configuration.ManagementOperateToken, httpapi.ScopeRead, httpapi.ScopeOperate),
 		httpapi.WithScopedManagementToken(configuration.ManagementDeployToken, httpapi.ScopeRead, httpapi.ScopeDeploy),
@@ -508,26 +629,87 @@ func serve(arguments []string) error {
 		apiOptions = append(apiOptions, httpapi.WithBrowserAuth(browserAuth))
 	}
 	api := httpapi.New(store, configuration.ListenAddress, configuration.ManagementToken, apiOptions...)
+
+	// Every fallible step is above this line, so nothing below can return
+	// before the loops it started have been drained.
+	loopContext, stopLoops := context.WithCancel(ctx)
+	defer stopLoops()
+	supervisor := service.NewSupervisor()
+	hostname, _ := os.Hostname()
+	for index := range *workers {
+		workerID := fmt.Sprintf("%s-%d-%d", hostname, os.Getpid(), index)
+		worker := service.NewWorker(store, executor, workerID, configuration.WorkerPoll)
+		supervisor.Go("worker "+workerID, func() { worker.Run(loopContext) })
+	}
+	deploymentWorker := service.NewDeploymentWorker(store, deployer, fmt.Sprintf("%s-%d-deployments", hostname, os.Getpid()), configuration.DeploymentPoll)
+	supervisor.Go("deployment worker", func() { deploymentWorker.Run(loopContext) })
+	scheduler := service.NewScheduler(store, configuration.SchedulerPoll)
+	supervisor.Go("scheduler", func() { scheduler.Run(loopContext) })
+	ntfyReconciler := service.NewNtfyReconciler(store, secretResolver)
+	supervisor.Go("ntfy reconciler", func() { ntfyReconciler.Run(loopContext) })
+	notificationWorker := service.NewNotificationWorker(
+		store, notificationConfig, notification.NewSender(vault), configuration.PublicURL,
+		fmt.Sprintf("%s-%d-notifications", hostname, os.Getpid()), configuration.NotificationPoll, configuration.NotificationExpiry,
+	)
+	supervisor.Go("notification worker", func() { notificationWorker.Run(loopContext) })
+
 	serverErrors := make(chan error, 1)
 	go func() {
 		slog.Info("control plane listening", "address", configuration.ListenAddress, "workers", *workers)
 		serverErrors <- api.ListenAndServe()
 	}()
 
+	var serveErr error
 	select {
-	case err := <-serverErrors:
-		return err
+	case serveErr = <-serverErrors:
+		slog.Error("control plane API stopped; draining", "error", serveErr)
 	case <-ctx.Done():
-		shutdownContext, cancel := context.WithTimeout(context.Background(), configuration.ShutdownPeriod)
-		defer cancel()
-		return api.Shutdown(shutdownContext)
+		// A second signal now terminates the process instead of waiting out
+		// the drain.
+		stop()
+		slog.Info("control plane stopping; draining", "period", configuration.ShutdownPeriod)
 	}
+	return errors.Join(serveErr, drain(configuration.ShutdownPeriod, api, supervisor, stopLoops))
+}
+
+// drain stops the API and the background loops under one deadline. The two run
+// concurrently so neither spends the other's share of the period, and the loops
+// get to destroy their VMs and record how their runs ended before the store
+// they write to is closed.
+func drain(period time.Duration, api *httpapi.Server, supervisor *service.Supervisor, stopLoops context.CancelFunc) error {
+	ctx, cancel := context.WithTimeout(context.Background(), period)
+	defer cancel()
+	stopLoops()
+	apiStopped := make(chan error, 1)
+	go func() { apiStopped <- api.Shutdown(ctx) }()
+	loopsErr := supervisor.Wait(ctx)
+	apiErr := <-apiStopped
+	if loopsErr != nil {
+		slog.Error("control plane stopped before its loops finished; their runs are recovered when their leases expire", "error", loopsErr)
+	} else {
+		slog.Info("control plane drained")
+	}
+	if apiErr != nil {
+		apiErr = fmt.Errorf("stop management API: %w", apiErr)
+	}
+	return errors.Join(apiErr, loopsErr)
+}
+
+// drainAllowance is the longest an attempt interrupted by shutdown may take to
+// finish legitimately: destroying its VM within the Husker cleanup budget, then
+// recording its outcome.
+func drainAllowance(configuration config.Config) time.Duration {
+	allowance := service.OutcomeTimeout
+	if configuration.Executor == "husker" {
+		allowance += configuration.HuskerCleanupTimeout
+	}
+	return allowance
 }
 
 func newExecutor(configuration config.Config, secrets runner.SecretResolver) (runner.Executor, error) {
 	switch configuration.Executor {
 	case "process":
-		return runner.NewProcessRunner(secrets), nil
+		return runner.NewProcessRunnerWithStateLimit(configuration.MaxAutomationStateBytes, secrets), nil
 	case "husker":
 		return newHuskerRunner(configuration, secrets)
 	default:
@@ -538,7 +720,7 @@ func newExecutor(configuration config.Config, secrets runner.SecretResolver) (ru
 func newBuilder(configuration config.Config) (service.Builder, error) {
 	switch configuration.Executor {
 	case "process":
-		return runner.NewProcessRunner(), nil
+		return runner.NewProcessRunnerWithStateLimit(configuration.MaxAutomationStateBytes), nil
 	case "husker":
 		return newHuskerRunner(configuration, nil)
 	default:
@@ -548,17 +730,25 @@ func newBuilder(configuration config.Config) (service.Builder, error) {
 
 func newHuskerRunner(configuration config.Config, secrets runner.SecretResolver) (*runner.HuskerRunner, error) {
 	return runner.NewHuskerRunner(runner.HuskerConfig{
-		URL:              configuration.HuskerURL,
-		Token:            configuration.HuskerToken,
-		RootFS:           configuration.HuskerRootFS,
-		Kernel:           configuration.HuskerKernel,
-		VCPUs:            configuration.HuskerVCPUs,
-		MemoryMiB:        configuration.HuskerMemory,
-		BuildNetwork:     configuration.HuskerBuildNetwork,
-		BuildTimeout:     configuration.HuskerBuildTimeout,
-		ProvisionTimeout: configuration.HuskerProvisionTimeout,
-		CleanupTimeout:   configuration.HuskerCleanupTimeout,
-		Secrets:          secrets,
+		URL:                     configuration.HuskerURL,
+		Token:                   configuration.HuskerToken,
+		RootFS:                  configuration.HuskerRootFS,
+		Kernel:                  configuration.HuskerKernel,
+		VCPUs:                   configuration.HuskerVCPUs,
+		MemoryMiB:               configuration.HuskerMemory,
+		BuildNetwork:            configuration.HuskerBuildNetwork,
+		BuildTimeout:            configuration.HuskerBuildTimeout,
+		ProvisionTimeout:        configuration.HuskerProvisionTimeout,
+		CleanupTimeout:          configuration.HuskerCleanupTimeout,
+		ToolBaseImage:           configuration.HuskerToolBaseImage,
+		ToolBaseDigest:          configuration.HuskerToolBaseDigest,
+		ToolPlatform:            configuration.HuskerToolPlatform,
+		MisePath:                configuration.HuskerMisePath,
+		MiseVersion:             configuration.HuskerMiseVersion,
+		MiseDigest:              configuration.HuskerMiseDigest,
+		ToolPrepareTimeout:      configuration.HuskerToolPrepareTimeout,
+		Secrets:                 secrets,
+		MaxAutomationStateBytes: configuration.MaxAutomationStateBytes,
 	})
 }
 
@@ -605,7 +795,7 @@ func openStore(ctx context.Context, configuration config.Config) (*database.Stor
 	if err := os.MkdirAll(configuration.DataDir, 0o750); err != nil {
 		return nil, fmt.Errorf("create data directory: %w", err)
 	}
-	store, err := database.Open(ctx, configuration.DatabaseURL)
+	store, err := database.Open(ctx, configuration.DatabaseURL, configuration.DataDir)
 	if err != nil {
 		return nil, err
 	}
@@ -629,16 +819,19 @@ func version() string {
 func usage() {
 	executable := filepath.Base(os.Args[0])
 	fmt.Fprintf(os.Stderr, `Usage:
+  %s draft [-name NAME] [-project PROJECT] [-output DIRECTORY] INTENT
   %s validate [directory]
   %s deploy [-api URL] [-idempotency-key KEY] [-wait=true] [directory]
-  %s deployment get|cancel|retry DEPLOYMENT_ID
+  %s deployment get|cancel|retry DEPLOYMENT_ID [-strand-approvals]
   %s rollback AUTOMATION_ID REVISION_ID
   %s retention plan|get|apply [PLAN_ID]
   %s secret list|get|set|delete [NAME]
+  %s notification test | resend-approval APPROVAL_ID
   %s recovery verify
   %s serve [-workers N]
   %s automations
   %s runs [-limit N]
+  %s runs replay RUN_ID
   %s version
-	`, executable, executable, executable, executable, executable, executable, executable, executable, executable, executable, executable)
+`, executable, executable, executable, executable, executable, executable, executable, executable, executable, executable, executable, executable, executable, executable)
 }

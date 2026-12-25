@@ -47,6 +47,7 @@ type Config struct {
 	MaxPackageBytes          int64
 	MaxExpandedPackageBytes  int64
 	MaxPackageEntries        int
+	MaxAutomationStateBytes  int
 	Executor                 string
 	HuskerURL                string
 	HuskerToken              string
@@ -58,6 +59,18 @@ type Config struct {
 	HuskerBuildTimeout       time.Duration
 	HuskerProvisionTimeout   time.Duration
 	HuskerCleanupTimeout     time.Duration
+	HuskerToolBaseImage      string
+	HuskerToolBaseDigest     string
+	HuskerToolPlatform       string
+	HuskerMisePath           string
+	HuskerMiseVersion        string
+	HuskerMiseDigest         string
+	HuskerToolPrepareTimeout time.Duration
+	PublicURL                string
+	NotificationsFile        string
+	NotificationsJSON        string
+	NotificationPoll         time.Duration
+	NotificationExpiry       time.Duration
 }
 
 func Load() Config {
@@ -84,12 +97,13 @@ func Load() Config {
 		OIDCSessionTTL:           durationEnv("WERKT_OIDC_SESSION_TTL", 12*time.Hour),
 		WorkerPoll:               durationEnv("WERKT_WORKER_POLL", 500*time.Millisecond),
 		SchedulerPoll:            durationEnv("WERKT_SCHEDULER_POLL", time.Second),
-		ShutdownPeriod:           durationEnv("WERKT_SHUTDOWN_PERIOD", 10*time.Second),
+		ShutdownPeriod:           durationEnv("WERKT_SHUTDOWN_PERIOD", 45*time.Second),
 		DeployTimeout:            durationEnv("WERKT_DEPLOY_TIMEOUT", 30*time.Minute),
 		DeploymentPoll:           durationEnv("WERKT_DEPLOYMENT_POLL", 500*time.Millisecond),
 		MaxPackageBytes:          int64Env("WERKT_MAX_PACKAGE_BYTES", 64<<20),
 		MaxExpandedPackageBytes:  int64Env("WERKT_MAX_EXPANDED_PACKAGE_BYTES", 256<<20),
 		MaxPackageEntries:        intEnv("WERKT_MAX_PACKAGE_ENTRIES", 10_000),
+		MaxAutomationStateBytes:  intEnv("WERKT_MAX_AUTOMATION_STATE_BYTES", 1<<20),
 		Executor:                 env("WERKT_EXECUTOR", "process"),
 		HuskerURL:                env("WERKT_HUSKER_URL", "http://127.0.0.1:8081"),
 		HuskerToken:              os.Getenv("WERKT_HUSKER_TOKEN"),
@@ -101,6 +115,18 @@ func Load() Config {
 		HuskerBuildTimeout:       durationEnv("WERKT_HUSKER_BUILD_TIMEOUT", 15*time.Minute),
 		HuskerProvisionTimeout:   durationEnv("WERKT_HUSKER_PROVISION_TIMEOUT", 2*time.Minute),
 		HuskerCleanupTimeout:     durationEnv("WERKT_HUSKER_CLEANUP_TIMEOUT", 30*time.Second),
+		HuskerToolBaseImage:      os.Getenv("WERKT_HUSKER_TOOL_BASE_IMAGE"),
+		HuskerToolBaseDigest:     os.Getenv("WERKT_HUSKER_TOOL_BASE_DIGEST"),
+		HuskerToolPlatform:       os.Getenv("WERKT_HUSKER_TOOL_PLATFORM"),
+		HuskerMisePath:           os.Getenv("WERKT_HUSKER_MISE_PATH"),
+		HuskerMiseVersion:        os.Getenv("WERKT_HUSKER_MISE_VERSION"),
+		HuskerMiseDigest:         os.Getenv("WERKT_HUSKER_MISE_DIGEST"),
+		HuskerToolPrepareTimeout: durationEnv("WERKT_HUSKER_TOOL_PREPARE_TIMEOUT", 20*time.Minute),
+		PublicURL:                env("WERKT_PUBLIC_URL", env("WERKT_API_URL", "http://127.0.0.1:8080")),
+		NotificationsFile:        os.Getenv("WERKT_NOTIFICATIONS_FILE"),
+		NotificationsJSON:        os.Getenv("WERKT_NOTIFICATIONS_JSON"),
+		NotificationPoll:         durationEnv("WERKT_NOTIFICATION_POLL", time.Second),
+		NotificationExpiry:       durationEnv("WERKT_NOTIFICATION_EXPIRY_WARNING", 24*time.Hour),
 	}
 }
 

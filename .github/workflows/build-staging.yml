@@ -1,4 +1,4 @@
-name: Deploy staging
+name: Build staging release
 
 on:
   workflow_dispatch:
@@ -11,7 +11,7 @@ env:
   WERKT_EXPECTED_INSTANCE: staging-control
 
 concurrency:
-  group: staging-deployment
+  group: staging-release-build
   cancel-in-progress: false
 
 jobs:
@@ -66,32 +66,3 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  deploy:
-    needs: build
-    runs-on: [self-hosted, linux, x64, staging-control]
-    environment:
-      name: staging
-      url: ${{ vars.WERKT_STAGING_URL }}
-    steps:
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
-        with:
-          name: werkt-staging-${{ github.run_id }}
-          path: release
-      - name: Verify and prepare release
-        working-directory: release
-        run: |
-          sha256sum --check werkt.sha256
-          # GitHub artifacts intentionally normalize file modes on download.
-          chmod 0755 werkt staging-smoke.sh
-      - name: Install with automatic readiness rollback
-        run: |
-          commit=$(tr -d '\n' < release/commit)
-          sudo /usr/local/sbin/install-werkt-release "$PWD/release/werkt" "$commit"
-      - name: Smoke test protected staging
-        env:
-          WERKT_STAGING_URL: ${{ vars.WERKT_STAGING_URL }}
-        run: |
-          export WERKT_EXPECTED_COMMIT
-          WERKT_EXPECTED_COMMIT=$(tr -d '\n' < release/commit)
-          release/staging-smoke.sh
-          sudo /usr/local/sbin/verify-werkt-staging "$WERKT_EXPECTED_COMMIT"

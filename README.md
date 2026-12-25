@@ -21,14 +21,38 @@ This is an executable MVP, not yet a production sandbox.
 - Bearer-protected management API for external agents and operators
 - Responsive management workspace at `/app/`, backed only by that public API
 - Filtered inventory, deployment progress, automation detail, pause/resume, manual runs, and audit history
+- Durable approval and failure notifications through ntfy, Telegram, Pushbullet, Pushover, or signed webhooks
 - AES-256-GCM secret vault with safe rotation, revision bindings, and runtime log redaction
 - Ed25519-signed artifact provenance verified before execution, reuse, and rollback
-- Digest-pinned OCI runtime and build images for Husker deployments
+- Exact `runtime.tools` environments prepared with mise into immutable local Husker images
+- Digest-pinned OCI runtime and build images as a compatibility escape hatch
 - Python, Rust, and Go examples
 - HTTP endpoints for health, automations, hooks, and run history
 - CLI commands for validation, deployment, serving, and inspection
 
 ## Quick start
+
+### Draft an automation from intent
+
+`werkt draft` is an opt-in, bring-your-own-key feature. It is disabled unless `TYPESAFE_API_KEY` is present. When enabled, it uses TypeSafe's Jev model at authoring time to turn a bounded plain-English task into typed workflow decisions, then compiles those decisions deterministically into a local, review-required Python package. Jev selects from Werkt's closed operation catalog; it does not generate code or arbitrary tool calls. Drafting does not deploy, run, or activate the automation, and the package persists only a SHA-256 of the original intent.
+
+```bash
+export TYPESAFE_API_KEY='...'
+werkt draft --project engineering --output ./release-brief \
+  'Every Friday, read the supplied Google Sheet, summarize it, and notify the operator.'
+```
+
+Werkt sends one speculative fan-out request containing Choice, Score, and Noul questions for the trigger, primary and optional operations, dependency edges, approval need, and execution risk. It validates every typed answer and probability distribution, applies explicit confidence thresholds, builds an acyclic graph, and inserts a durable approval gate for consequential work. The package contains `automation.yaml`, `main.py`, an auditable `workflow_plan.py`, focused `unittest` tests, `werkt.plan.json`, and a review checklist. An existing output path is never overwritten.
+
+Review the generated source and warnings, configure the named secrets, then verify it explicitly:
+
+```bash
+werkt validate ./release-brief
+python3 -m unittest discover -s ./release-brief -p 'test_*.py'
+werkt deploy ./release-brief
+```
+
+Use `WERKT_DRAFT_MODEL` or `--model` to select another TypeSafe model (the default is `jev-1.14.0`), and `WERKT_DRAFT_API_BASE` or `--api-base` to select the API base. Pipe the intent on stdin when it should not appear in shell history. Drafting transmits the intent to TypeSafe; `TYPESAFE_API_KEY` is read from the environment and is never written to the package. Generated operations are intentionally limited to Werkt's embedded Zoom, Google Sheets, OpenAI, and operator-notification capabilities; unsupported integrations remain an explicit authoring task instead of becoming hallucinated code.
 
 Start PostgreSQL:
 
@@ -92,6 +116,26 @@ go run ./cmd/werkt runs
 curl http://localhost:8080/api/v1/runs
 ```
 
+### Replay a failed run
+
+From a Werkt operator host with access to the database, artifact directory,
+signing key, and Husker:
+
+```bash
+WERKT_EXECUTOR=husker werkt runs replay RUN_ID
+```
+
+The command supports failed `state-limit-smoke` runs whose attempt state was
+recorded. It loads the original event, state, and signed revision, then runs
+them in a fresh offline VM. The JSON result includes the replay logs and
+`matched`. The command exits successfully when the original error and logs
+match, ignoring the VM-specific paths.
+
+Replay leaves the failed run and live automation state intact. It requires the
+migration to have been applied by the control plane and the original artifact
+to remain available. Runs that failed before snapshot capture are unavailable
+for replay.
+
 ## Install a release
 
 Werkt publishes static Linux and macOS archives for AMD64 and ARM64. Download
@@ -133,6 +177,7 @@ curl -H "Authorization: Bearer $WERKT_MANAGEMENT_TOKEN" \
 ```
 
 See [docs/management-api.md](docs/management-api.md) for the full agent-facing contract and the workspace/API relationship.
+See [docs/notifications.md](docs/notifications.md) for durable control-plane notification routes and provider configuration.
 
 ## Private staging
 
@@ -211,7 +256,8 @@ triggers:
       secret: infrastructure/process-alert/webhook
 runtime:
   language: python
-  image: python@sha256:540c7d91f98ff6880174c40e99067bf5941eb54d818a7a5e094d188b196a934d
+  tools:
+    python: 3.13.7
   command: [python3, main.py]
   egress:
     - host: incidents.example.com
@@ -231,14 +277,21 @@ execution:
 
 `runtime.language` selects a managed language integration when one exists; Python
 packages receive Werkt's embedded authoring SDK. The actual process contract is
-still `runtime.command`, so any executable language works. `deployment.checks`
-uses the same language-neutral command-array contract: checks run in order after
-the optional build, each with a stable ID and timeout. Husker deployments require
-`runtime.image` and any explicit `runtime.buildImage` to use
-`name@sha256:<digest>` OCI references. When `runtime.build` is present,
-`runtime.buildImage` can select a separate pinned toolchain image; otherwise the
-pinned runtime image is reused. The local process executor ignores both image
-fields but still signs and verifies the produced artifact.
+still `runtime.command`, so any executable language works. `runtime.tools` is an
+exact-version, catalog-governed request and cannot be combined with image fields.
+The Husker deployment worker uses a checksum-pinned mise binary inside a
+secret-free preparation VM, commits the stopped root filesystem into Husker's
+local immutable image catalog, and binds both its logical identity and resulting
+content digest into the revision. No per-automation Dockerfile or OCI image is
+created. `deployment.checks` uses the same language-neutral command-array
+contract: checks run in order after the optional build, each with a stable ID
+and timeout.
+
+For software outside the curated tools catalog, `runtime.image` and optional
+`runtime.buildImage` remain escape hatches and must use
+`name@sha256:<digest>` OCI references. The local process executor ignores image
+fields and does not materialize `runtime.tools`; the requested commands must
+already exist on the development host.
 
 Werkt derives a domain-separated Ed25519 artifact-signing key from the persistent 32-byte `WERKT_SECRET_KEY`; the encryption and signing keys are never reused directly. The attestation binds the artifact tree (including executable modes), source content hash, automation identity, and effective images. Its digest, signature, public key, and signing-key fingerprint are stored with the revision, returned by the management API, and shown in the workspace. Artifact metadata lives under the reserved `.werkt` directory and is excluded from automation execution.
 
@@ -263,9 +316,9 @@ The runner sets these variables for every run:
 
 The program reads the event envelope from `WERKT_EVENT_PATH`, writes a JSON result to `WERKT_RESULT_PATH`, logs to stdout/stderr, and exits non-zero on failure. If it produces no result file, the result defaults to `{}`.
 
-`WERKT_CONTROL_PATH` enables durable, transactional continuation after a
-successful run: a time-based `defer`, a typed operator `approval`, or both when
-an approval needs a state-aware expiry continuation.
+`WERKT_CONTROL_PATH` enables durable, transactional actions after a successful
+run: a time-based `defer`, a typed operator `approval`, provider-neutral
+operator `notifications`, or combinations of these.
 Continuations remain pinned to the requesting immutable revision. See
 [docs/execution.md](docs/execution.md) for the language-neutral shapes and
 [docs/management-api.md](docs/management-api.md) for approval resolution.
@@ -289,7 +342,7 @@ The event envelope is stable across every trigger and runtime:
 
 Python automations can use the injected `werkt` package instead of handling
 protocol files directly. It includes typed events and context, transactional
-job helpers, combined approval/expiry control, reusable service connectors, and
+job helpers, combined approval/expiry control, provider-neutral notifications, reusable service connectors, and
 a socket-free connector test harness. The SDK is embedded in the immutable
 artifact and its digest is part of the revision identity. See
 [docs/python-sdk.md](docs/python-sdk.md) for the authoring model and examples.
@@ -304,6 +357,9 @@ artifact and its digest is part of the revision identity. See
 | `WERKT_LISTEN_ADDR` | `127.0.0.1:8080` |
 | `WERKT_ENVIRONMENT` | deployment build target, otherwise `development`; operator-visible environment |
 | `WERKT_INSTANCE` | deployment build target, otherwise listen address; operator-visible instance identity |
+| `TYPESAFE_API_KEY` | empty; enables opt-in BYOK Jev workflow drafting when set |
+| `WERKT_DRAFT_MODEL` | `jev-1.14.0`; TypeSafe model used for workflow drafting |
+| `WERKT_DRAFT_API_BASE` | TypeSafe API default; override for compatible endpoints |
 | `WERKT_MANAGEMENT_TOKEN` | empty; legacy full-access management token |
 | `WERKT_MANAGEMENT_READ_TOKEN` | empty; inventory, run, deployment, and audit reads |
 | `WERKT_MANAGEMENT_OPERATE_TOKEN` | empty; read plus pause/resume, rollback, and manual runs |
@@ -320,12 +376,13 @@ artifact and its digest is part of the revision identity. See
 | `WERKT_OIDC_SESSION_TTL` | `12h` |
 | `WERKT_WORKER_POLL` | `500ms` |
 | `WERKT_SCHEDULER_POLL` | `1s` |
-| `WERKT_SHUTDOWN_PERIOD` | `10s` |
+| `WERKT_SHUTDOWN_PERIOD` | `45s`; the longest shutdown waits for running attempts to destroy their VMs and record their outcome. It returns as soon as they have; keep it above `WERKT_HUSKER_CLEANUP_TIMEOUT` plus 5s |
 | `WERKT_DEPLOY_TIMEOUT` | `30m` |
 | `WERKT_DEPLOYMENT_POLL` | `500ms` |
 | `WERKT_MAX_PACKAGE_BYTES` | `67108864` (64 MiB compressed) |
 | `WERKT_MAX_EXPANDED_PACKAGE_BYTES` | `268435456` (256 MiB extracted) |
 | `WERKT_MAX_PACKAGE_ENTRIES` | `10000` |
+| `WERKT_MAX_AUTOMATION_STATE_BYTES` | `1048576` (1 MiB per automation snapshot) |
 | `WERKT_EXECUTOR` | `process` |
 | `WERKT_HUSKER_URL` | `http://127.0.0.1:8081` |
 | `WERKT_HUSKER_TOKEN` | empty |
@@ -337,6 +394,13 @@ artifact and its digest is part of the revision identity. See
 | `WERKT_HUSKER_BUILD_TIMEOUT` | `15m` |
 | `WERKT_HUSKER_PROVISION_TIMEOUT` | `2m` |
 | `WERKT_HUSKER_CLEANUP_TIMEOUT` | `30s` |
+| `WERKT_HUSKER_TOOL_BASE_IMAGE` | local Husker catalog image used by `runtime.tools` |
+| `WERKT_HUSKER_TOOL_BASE_DIGEST` | required SHA-256 of that base image |
+| `WERKT_HUSKER_TOOL_PLATFORM` | required `linux-amd64` or `linux-arm64` |
+| `WERKT_HUSKER_MISE_PATH` | absolute path to the host-provisioned mise binary |
+| `WERKT_HUSKER_MISE_VERSION` | required exact mise version |
+| `WERKT_HUSKER_MISE_DIGEST` | required SHA-256 of the mise binary |
+| `WERKT_HUSKER_TOOL_PREPARE_TIMEOUT` | `20m` |
 
 Webhook `secret`, email/ntfy `tokenSecret`, and `runtime.secrets` values are lowercase hierarchical names in the Werkt vault. Their plaintext values never appear in manifests, API responses, audit details, or PostgreSQL rows.
 
@@ -345,6 +409,11 @@ Webhook `secret`, email/ntfy `tokenSecret`, and `runtime.secrets` values are low
 Set `WERKT_EXECUTOR=husker`, point `WERKT_HUSKER_URL` at the daemon, and set its bearer token when authentication is enabled. Each attempt gets a fresh VM, an immutable artifact upload, the same event/result protocol, and a hard server-side expiration. Werkt requests `network: none` when `runtime.egress` is empty and `network: filtered` with the exact policy otherwise. Husker versions that predate filtered networking reject that distinct mode instead of silently running unrestricted. Werkt destroys the VM after collecting the result; the Husker deadline is the cleanup fallback if a worker crashes.
 
 Deployments with `runtime.build` get a separate short-lived builder VM. Builds default to NAT so package managers can fetch dependencies, while runtime VMs remain offline. Werkt uploads the source, invokes the build command directly without a shell, downloads the result in bounded ranges, rejects links and unsafe archive paths, and atomically promotes the completed workspace. Set `WERKT_HUSKER_BUILD_NETWORK=none` for fully vendored builds.
+
+For `runtime.tools`, environment preparation is a separate deployment phase. It
+receives no automation source or secrets and gets only the catalog's exact
+download allowlist. Normal build and runtime VMs clone the committed local
+image; runtime networking remains governed solely by `runtime.egress`.
 
 Warm pools are deliberately not used yet: Husker's current snapshot-fork pool path is NAT-only, while Werkt's safe default is no guest network. Cold one-shot VMs preserve the intended security boundary until isolated pool forks exist.
 

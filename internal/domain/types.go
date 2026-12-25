@@ -2,7 +2,15 @@ package domain
 
 import (
 	"encoding/json"
+	"errors"
 	"time"
+)
+
+var (
+	ErrRunnerCapacity         = errors.New("runner capacity unavailable")
+	ErrUpstreamAuthentication = errors.New("upstream authentication rejected")
+	ErrUpstreamUnavailable    = errors.New("upstream temporarily unavailable")
+	ErrRunTimeout             = errors.New("automation execution timed out")
 )
 
 const (
@@ -58,11 +66,64 @@ type Runtime struct {
 	Language    string            `yaml:"language" json:"language"`
 	Image       string            `yaml:"image,omitempty" json:"image,omitempty"`
 	BuildImage  string            `yaml:"buildImage,omitempty" json:"buildImage,omitempty"`
+	Tools       map[string]string `yaml:"tools,omitempty" json:"tools,omitempty"`
 	Build       []string          `yaml:"build,omitempty" json:"build,omitempty"`
 	Command     []string          `yaml:"command" json:"command"`
 	Environment map[string]string `yaml:"environment,omitempty" json:"environment,omitempty"`
 	Secrets     map[string]string `yaml:"secrets,omitempty" json:"secrets,omitempty"`
 	Egress      []EgressRule      `yaml:"egress,omitempty" json:"egress,omitempty"`
+	// ResolvedTools is control-plane output. It is persisted with a revision but
+	// cannot be supplied by automation YAML.
+	ResolvedTools *ResolvedToolEnvironment `yaml:"-" json:"resolvedTools,omitempty"`
+}
+
+// ResolvedToolEnvironment is the immutable execution environment selected for
+// runtime.tools. It binds the public request to the catalog, preparation code,
+// installer and base-image inputs, plus the resulting Husker image bytes.
+type ResolvedToolEnvironment struct {
+	Version           int            `json:"version"`
+	IdentityDigest    string         `json:"identityDigest"`
+	Image             string         `json:"image"`
+	ImageDigest       string         `json:"imageDigest"`
+	CatalogRevision   string         `json:"catalogRevision"`
+	PreparerRevision  string         `json:"preparerRevision"`
+	Platform          string         `json:"platform"`
+	BaseImage         string         `json:"baseImage"`
+	BaseImageDigest   string         `json:"baseImageDigest"`
+	Installer         ToolInstaller  `json:"installer"`
+	Tools             []ResolvedTool `json:"tools"`
+	Capabilities      []string       `json:"capabilities"`
+	PreparationEgress []EgressRule   `json:"preparationEgress"`
+}
+
+type ToolInstaller struct {
+	Name    string `json:"name"`
+	Version string `json:"version"`
+	Digest  string `json:"digest"`
+}
+
+type ResolvedTool struct {
+	Name         string                   `json:"name"`
+	Version      string                   `json:"version"`
+	Backend      string                   `json:"backend"`
+	Executables  []ResolvedToolExecutable `json:"executables,omitempty"`
+	Capabilities []string                 `json:"capabilities"`
+	Artifact     *ToolArtifact            `json:"artifact,omitempty"`
+}
+
+type ResolvedToolExecutable struct {
+	Name         string `json:"name"`
+	RelativePath string `json:"relativePath"`
+}
+
+// ToolArtifact pins a catalog tool to the exact archive bytes mise must
+// verify before the prepared image can be committed.
+type ToolArtifact struct {
+	URL             string `json:"url"`
+	Digest          string `json:"digest"`
+	SizeBytes       int64  `json:"sizeBytes"`
+	Format          string `json:"format"`
+	StripComponents int    `json:"stripComponents"`
 }
 
 // EgressRule names one exact destination available to an automation at
@@ -105,10 +166,11 @@ func (c DeploymentCheck) TimeoutDuration() time.Duration {
 }
 
 type Execution struct {
-	Timeout     string      `yaml:"timeout,omitempty" json:"timeout,omitempty"`
-	Retries     int         `yaml:"retries,omitempty" json:"retries,omitempty"`
-	Concurrency string      `yaml:"concurrency,omitempty" json:"concurrency,omitempty"`
-	State       StatePolicy `yaml:"state,omitempty" json:"state,omitempty"`
+	DependencyExitCodes bool        `yaml:"dependencyExitCodes,omitempty" json:"dependencyExitCodes,omitempty"`
+	Timeout             string      `yaml:"timeout,omitempty" json:"timeout,omitempty"`
+	Retries             int         `yaml:"retries,omitempty" json:"retries,omitempty"`
+	Concurrency         string      `yaml:"concurrency,omitempty" json:"concurrency,omitempty"`
+	State               StatePolicy `yaml:"state,omitempty" json:"state,omitempty"`
 }
 
 // StatePolicy enables a bounded JSON object that is snapshotted before an
@@ -184,8 +246,24 @@ type RunEvent struct {
 // RunControl is a bounded, language-neutral request for Werkt to continue an
 // automation after the current attempt and its state commit succeed.
 type RunControl struct {
-	Defer    *DeferredRunRequest `json:"defer,omitempty"`
-	Approval *ApprovalRequest    `json:"approval,omitempty"`
+	SkipRecovery  bool                  `json:"skipRecovery,omitempty"`
+	Defer         *DeferredRunRequest   `json:"defer,omitempty"`
+	Approval      *ApprovalRequest      `json:"approval,omitempty"`
+	Notifications []NotificationRequest `json:"notifications,omitempty"`
+}
+
+// NotificationRequest describes an operator-facing message without exposing a
+// delivery provider or its credentials to automation code. Key is idempotent
+// within a run; Werkt supplies routing, retries, and audit trail. The message
+// opens the run unless the automation names where the operator should go
+// instead, such as the record it just changed.
+type NotificationRequest struct {
+	Key      string `json:"key"`
+	Title    string `json:"title"`
+	Body     string `json:"body"`
+	Priority string `json:"priority,omitempty"`
+	URL      string `json:"url,omitempty"`
+	URLTitle string `json:"urlTitle,omitempty"`
 }
 
 type DeferredRunRequest struct {
@@ -268,16 +346,17 @@ type RunnableRun struct {
 // and source content that produced a revision. The signature is verified from
 // externally custodied key material before every execution attempt.
 type ArtifactProvenance struct {
-	Version        int    `json:"version"`
-	ArtifactDigest string `json:"artifactDigest"`
-	ContentHash    string `json:"contentHash"`
-	AutomationID   string `json:"automationId"`
-	RuntimeImage   string `json:"runtimeImage,omitempty"`
-	BuildImage     string `json:"buildImage,omitempty"`
-	Algorithm      string `json:"algorithm"`
-	SigningKeyID   string `json:"signingKeyId"`
-	PublicKey      string `json:"publicKey"`
-	Signature      string `json:"signature"`
+	Version         int                      `json:"version"`
+	ArtifactDigest  string                   `json:"artifactDigest"`
+	ContentHash     string                   `json:"contentHash"`
+	AutomationID    string                   `json:"automationId"`
+	RuntimeImage    string                   `json:"runtimeImage,omitempty"`
+	BuildImage      string                   `json:"buildImage,omitempty"`
+	ToolEnvironment *ResolvedToolEnvironment `json:"toolEnvironment,omitempty"`
+	Algorithm       string                   `json:"algorithm"`
+	SigningKeyID    string                   `json:"signingKeyId"`
+	PublicKey       string                   `json:"publicKey"`
+	Signature       string                   `json:"signature"`
 }
 
 // Deployment is the durable, agent-visible lifecycle of one uploaded package.
@@ -287,6 +366,7 @@ type Deployment struct {
 	Status            string              `json:"status"`
 	AutomationID      string              `json:"automationId,omitempty"`
 	PackageDigest     string              `json:"packageDigest"`
+	ContentDigest     string              `json:"contentDigest,omitempty"`
 	ContentHash       string              `json:"contentHash,omitempty"`
 	RevisionID        string              `json:"revisionId,omitempty"`
 	RetryOf           string              `json:"retryOf,omitempty"`
@@ -299,6 +379,9 @@ type Deployment struct {
 	StartedAt         *time.Time          `json:"startedAt,omitempty"`
 	FinishedAt        *time.Time          `json:"finishedAt,omitempty"`
 	CancelRequestedAt *time.Time          `json:"cancelRequestedAt,omitempty"`
+	// StrandApprovals records that the operator chose to activate this
+	// deployment even though pending approvals would become unanswerable.
+	StrandApprovals bool `json:"strandApprovals,omitempty"`
 }
 
 type RunnableDeployment struct {

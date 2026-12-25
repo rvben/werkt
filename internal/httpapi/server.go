@@ -34,7 +34,10 @@ import (
 
 const maxWebhookBody = 2 << 20
 const maxEmailBody = 12 << 20
-const minimumIngressSecretBytes = 32
+const (
+	minimumIngressSecretBytes   = 32
+	minimumZoomSecretTokenBytes = 16
+)
 const defaultWebhookSignatureHeader = "X-Werkt-Signature"
 const webhookTimestampHeader = "X-Werkt-Timestamp"
 const webhookSignatureTolerance = 5 * time.Minute
@@ -43,6 +46,7 @@ const webhookSignatureTolerance = 5 * time.Minute
 var openAPIFS embed.FS
 
 type Server struct {
+	investigations   InvestigationRegistry
 	store            Store
 	deploymentIntake DeploymentIntake
 	retention        RetentionManager
@@ -53,6 +57,7 @@ type Server struct {
 	environment      string
 	instance         string
 	browserAuth      *BrowserAuth
+	authoringEnabled bool
 	server           *http.Server
 }
 
@@ -74,7 +79,7 @@ type Store interface {
 	ListDeploymentsPage(context.Context, string, string, database.ListCursor, int) ([]domain.Deployment, error)
 	GetDeployment(context.Context, string) (domain.Deployment, error)
 	RequestDeploymentCancellation(context.Context, string, string) (domain.Deployment, error)
-	RetryDeployment(context.Context, string, string, string, string) (domain.Deployment, bool, error)
+	RetryDeployment(context.Context, string, string, string, string, bool) (domain.Deployment, bool, error)
 }
 
 type DeploymentIntake interface {
@@ -143,6 +148,10 @@ func WithOperatorScope(environment, instance string) Option {
 	}
 }
 
+func WithAuthoringEnabled(enabled bool) Option {
+	return func(server *Server) { server.authoringEnabled = enabled }
+}
+
 func WithScopedManagementToken(token string, scopes ...ManagementScope) Option {
 	return func(server *Server) {
 		token = strings.TrimSpace(token)
@@ -163,6 +172,10 @@ func New(store Store, address, managementToken string, options ...Option) *Serve
 		option(value)
 	}
 	mux := http.NewServeMux()
+	mux.Handle("GET /api/v1/investigations", value.requireManagementAuth(ScopeRead, http.HandlerFunc(value.listInvestigations)))
+	mux.Handle("GET /api/v1/investigations/{investigation}", value.requireManagementAuth(ScopeRead, http.HandlerFunc(value.getInvestigation)))
+	mux.Handle("POST /api/v1/investigations", value.requireManagementAuth(ScopeOperate, http.HandlerFunc(value.reserveInvestigation)))
+	mux.Handle("PUT /api/v1/investigations/{investigation}", value.requireManagementAuth(ScopeOperate, http.HandlerFunc(value.updateInvestigation)))
 	mux.HandleFunc("GET /{$}", value.workspaceRoot)
 	mux.HandleFunc("GET /app", value.workspaceRoot)
 	mux.HandleFunc("GET /app/", value.workspace)
@@ -231,6 +244,8 @@ func (s *Server) createDeployment(response http.ResponseWriter, request *http.Re
 			writeError(response, http.StatusUnprocessableEntity, err.Error())
 		case errors.Is(err, database.ErrDeploymentIdempotencyConflict):
 			writeProblem(response, http.StatusConflict, "idempotency_conflict", err.Error(), false, map[string]any{"header": "Idempotency-Key"})
+		case errors.Is(err, database.ErrDeploymentContentUnverifiable):
+			writeProblem(response, http.StatusConflict, "idempotency_unverifiable", err.Error(), false, map[string]any{"header": "Idempotency-Key"})
 		case errors.Is(err, packageio.ErrCompressedLimit), errors.Is(err, packageio.ErrExpandedLimit), errors.Is(err, packageio.ErrEntryLimit):
 			writeError(response, http.StatusRequestEntityTooLarge, err.Error())
 		case errors.Is(err, packageio.ErrUnsafeArchive), errors.Is(err, packageio.ErrInvalidArchive):
@@ -335,13 +350,25 @@ func (s *Server) retryDeployment(response http.ResponseWriter, request *http.Req
 		writeError(response, http.StatusBadRequest, err.Error())
 		return
 	}
+	// Stranding approvals is a decision an operator makes about specific
+	// pending requests, so anything but an explicit true or false is refused
+	// rather than read as either.
+	strandApprovals := false
+	switch value := strings.TrimSpace(request.Header.Get("X-Werkt-Strand-Approvals")); value {
+	case "", "false":
+	case "true":
+		strandApprovals = true
+	default:
+		writeError(response, http.StatusBadRequest, "X-Werkt-Strand-Approvals must be true or false")
+		return
+	}
 	deploymentID, err := service.NewDeploymentID()
 	if err != nil {
 		writeError(response, http.StatusInternalServerError, "create deployment identity")
 		return
 	}
 	value, created, err := s.store.RetryDeployment(
-		request.Context(), request.PathValue("deployment"), deploymentID, idempotencyKey, requestActor(request),
+		request.Context(), request.PathValue("deployment"), deploymentID, idempotencyKey, requestActor(request), strandApprovals,
 	)
 	switch {
 	case errors.Is(err, database.ErrDeploymentNotFound):
@@ -571,7 +598,7 @@ func (s *Server) email(response http.ResponseWriter, request *http.Request) {
 		writeError(response, http.StatusServiceUnavailable, "trigger credential unavailable")
 		return
 	}
-	token, ok := s.ingressSecret(response, request, config.TokenSecret)
+	token, ok := s.ingressSecret(response, request, config.TokenSecret, minimumIngressSecretBytes)
 	if !ok {
 		return
 	}
@@ -691,7 +718,14 @@ func (s *Server) webhook(response http.ResponseWriter, request *http.Request) {
 		writeError(response, http.StatusServiceUnavailable, "trigger credential unavailable")
 		return
 	}
-	secret, ok := s.ingressSecret(response, request, config.Secret)
+	minimumSecretBytes := minimumIngressSecretBytes
+	if config.Provider == "zoom" {
+		// Zoom issues and owns the webhook Secret Token. Its provider-managed
+		// values can be shorter than Werkt's minimum for operator-generated
+		// HMAC secrets, so validate them against Zoom's supported contract.
+		minimumSecretBytes = minimumZoomSecretTokenBytes
+	}
+	secret, ok := s.ingressSecret(response, request, config.Secret, minimumSecretBytes)
 	if !ok {
 		return
 	}
@@ -892,15 +926,15 @@ func (s *Server) triggerIngressPolicy(response http.ResponseWriter, request *htt
 	return policy, true
 }
 
-func (s *Server) ingressSecret(response http.ResponseWriter, request *http.Request, name string) ([]byte, bool) {
+func (s *Server) ingressSecret(response http.ResponseWriter, request *http.Request, name string, minimumBytes int) ([]byte, bool) {
 	if s.secrets == nil {
 		writeError(response, http.StatusServiceUnavailable, "trigger credential unavailable")
 		return nil, false
 	}
 	values, err := s.secrets.Resolve(request.Context(), []string{name})
 	secret := values[name]
-	if err != nil || len(secret) < minimumIngressSecretBytes {
-		slog.Error("trigger credential is missing or too short", "secret", name, "minimumBytes", minimumIngressSecretBytes, "error", err)
+	if err != nil || len(secret) < minimumBytes {
+		slog.Error("trigger credential is missing or too short", "secret", name, "minimumBytes", minimumBytes, "error", err)
 		writeError(response, http.StatusServiceUnavailable, "trigger credential unavailable")
 		return nil, false
 	}

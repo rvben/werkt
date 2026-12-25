@@ -1,0 +1,1 @@
+ALTER TABLE runs ADD COLUMN capacity_deadline TIMESTAMPTZ;

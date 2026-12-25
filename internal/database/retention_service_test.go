@@ -2,6 +2,8 @@ package database_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,7 +23,8 @@ func TestRetentionManagerRevalidatesPlanBeforeDeleting(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	store, err := database.Open(ctx, databaseURL)
+	dataDir := t.TempDir()
+	store, err := database.Open(ctx, databaseURL, dataDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +45,6 @@ func TestRetentionManagerRevalidatesPlanBeforeDeleting(t *testing.T) {
 	reset()
 	defer reset()
 
-	dataDir := t.TempDir()
 	deletedSource := filepath.Join(dataDir, "deployment-sources", "dep_delete")
 	protectedSource := filepath.Join(dataDir, "deployment-sources", "dep_protect")
 	writeRetentionFixture(t, deletedSource)
@@ -82,7 +84,7 @@ func TestRetentionManagerRevalidatesPlanBeforeDeleting(t *testing.T) {
 
 	// Both resources become protected after the dry run: a retry starts using
 	// the shared source and rollback makes the inactive artifact active.
-	if _, created, err := store.RetryDeployment(ctx, "dep_protect", "dep_retry", "retry-after-plan", "agent:repair"); err != nil || !created {
+	if _, created, err := store.RetryDeployment(ctx, "dep_protect", "dep_retry", "retry-after-plan", "agent:repair", false); err != nil || !created {
 		t.Fatalf("retry created=%v err=%v", created, err)
 	}
 	if changed, err := store.RollbackAutomation(ctx, manifest.Metadata.Name, inactiveRevision, "agent:operator"); err != nil || !changed {
@@ -121,7 +123,8 @@ func retentionArtifactProvenance(value domain.Manifest, contentHash string) doma
 
 func createFailedDeployment(t *testing.T, ctx context.Context, store *database.Store, id, key, sourcePath, worker string) {
 	t.Helper()
-	if _, created, err := store.CreateDeployment(ctx, id, key, strings.Repeat("f", 64), sourcePath, "agent:test"); err != nil || !created {
+	contentDigest := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(id)))
+	if _, created, err := store.CreateDeployment(ctx, id, key, strings.Repeat("f", 64), contentDigest, sourcePath, "agent:test"); err != nil || !created {
 		t.Fatalf("create %s: created=%v err=%v", id, created, err)
 	}
 	claimed, err := store.AcquireDeployment(ctx, worker, time.Minute)

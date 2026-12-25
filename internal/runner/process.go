@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/rvben/werkt/internal/domain"
@@ -18,16 +19,42 @@ import (
 
 const maxLogs = 1 << 20
 
+// processWaitDelay bounds how long a cancelled command's output is still read
+// after its process group has been killed.
+const processWaitDelay = 5 * time.Second
+
+// commandInGroup starts argv in a process group of its own and, when ctx ends,
+// kills the whole group rather than only the command. Anything the command
+// started would otherwise outlive a cancelled attempt, overlap the attempt that
+// replaces it, and hold the output pipes open so the cancellation never returns.
+func commandInGroup(ctx context.Context, argv []string) *exec.Cmd {
+	command := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	command.Cancel = func() error {
+		if err := syscall.Kill(-command.Process.Pid, syscall.SIGKILL); !errors.Is(err, syscall.ESRCH) {
+			return err
+		}
+		return os.ErrProcessDone
+	}
+	command.WaitDelay = processWaitDelay
+	return command
+}
+
 type ProcessRunner struct {
-	secrets SecretResolver
+	secrets       SecretResolver
+	maxStateBytes int
 }
 
 func NewProcessRunner(resolvers ...SecretResolver) *ProcessRunner {
+	return NewProcessRunnerWithStateLimit(0, resolvers...)
+}
+
+func NewProcessRunnerWithStateLimit(maxBytes int, resolvers ...SecretResolver) *ProcessRunner {
 	var resolver SecretResolver
 	if len(resolvers) > 0 {
 		resolver = resolvers[0]
 	}
-	return &ProcessRunner{secrets: resolver}
+	return &ProcessRunner{secrets: resolver, maxStateBytes: automationStateLimit(maxBytes)}
 }
 
 func (r *ProcessRunner) Build(ctx context.Context, directory string, value domain.Manifest, reporter domain.DeploymentStepReporter) error {
@@ -59,7 +86,7 @@ func runPromotionCommand(ctx context.Context, directory string, values map[strin
 			return err
 		}
 	}
-	command := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	command := commandInGroup(ctx, argv)
 	command.Dir = directory
 	command.Env = append(inheritedRuntimeEnvironment(), environment(values)...)
 	var output limitedBuffer
@@ -119,7 +146,7 @@ func (r *ProcessRunner) Execute(parent context.Context, run domain.RunnableRun) 
 	if len(run.Manifest.Runtime.Egress) > 0 {
 		return Result{}, errors.New("runtime.egress requires the husker executor; the process executor cannot enforce network policy")
 	}
-	ctx, cancel := context.WithTimeout(parent, run.Manifest.Execution.TimeoutDuration())
+	ctx, cancel := withAttemptTimeout(parent, run.Manifest.Execution.TimeoutDuration())
 	defer cancel()
 	resolved, err := resolveRuntimeEnvironment(parent, r.secrets, run.Manifest.Runtime)
 	if err != nil {
@@ -152,7 +179,7 @@ func (r *ProcessRunner) Execute(parent context.Context, run domain.RunnableRun) 
 		if len(state) == 0 {
 			state = json.RawMessage(`{}`)
 		}
-		if _, err := validateAutomationState(state); err != nil {
+		if _, err := validateAutomationState(state, r.maxStateBytes); err != nil {
 			return Result{}, fmt.Errorf("initialize automation state: %w", err)
 		}
 		if err := os.WriteFile(statePath, state, 0o600); err != nil {
@@ -160,8 +187,9 @@ func (r *ProcessRunner) Execute(parent context.Context, run domain.RunnableRun) 
 		}
 	}
 
-	command := exec.CommandContext(ctx, run.Manifest.Runtime.Command[0], run.Manifest.Runtime.Command[1:]...)
+	command := commandInGroup(ctx, run.Manifest.Runtime.Command)
 	command.Dir = run.ArtifactPath
+	resolved.values["WERKT_STATE_MAX_BYTES"] = fmt.Sprint(r.maxStateBytes)
 	command.Env = append(inheritedRuntimeEnvironment(), runtimeEnvironment(run, eventPath, resultPath, controlPath, statePath, resolved.values)...)
 	var stdout, stderr bytes.Buffer
 	command.Stdout = &stdout
@@ -169,9 +197,15 @@ func (r *ProcessRunner) Execute(parent context.Context, run domain.RunnableRun) 
 	commandErr := command.Run()
 	logs := formatLogs(redactor.Redact(stdout.String()), redactor.Redact(stderr.String()))
 	if ctx.Err() != nil {
-		return Result{Logs: logs}, fmt.Errorf("automation exceeded timeout %s: %w", run.Manifest.Execution.TimeoutDuration(), ctx.Err())
+		return Result{Logs: logs}, attemptEnded(ctx, run.Manifest.Execution.TimeoutDuration())
 	}
 	if commandErr != nil {
+		var exitError *exec.ExitError
+		if errors.As(commandErr, &exitError) {
+			if reason := automationExitReason(run.Manifest.Execution, exitError.ExitCode()); reason != nil {
+				return Result{Logs: logs}, fmt.Errorf("automation process exited with code %d: %w", exitError.ExitCode(), reason)
+			}
+		}
 		return Result{Logs: logs}, fmt.Errorf("automation process failed: %w", redactor.Error(commandErr))
 	}
 
@@ -194,11 +228,11 @@ func (r *ProcessRunner) Execute(parent context.Context, run domain.RunnableRun) 
 		return Result{Logs: logs}, err
 	}
 	if statePath != "" {
-		stateJSON, err := readBoundedFile(statePath, MaxAutomationStateBytes)
+		stateJSON, err := readBoundedFile(statePath, r.maxStateBytes)
 		if err != nil {
 			return Result{Logs: logs}, fmt.Errorf("read automation state: %w", err)
 		}
-		result.State, err = validateAutomationState(stateJSON)
+		result.State, err = validateAutomationState(stateJSON, r.maxStateBytes)
 		if err != nil {
 			return Result{Logs: logs}, err
 		}

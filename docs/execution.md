@@ -6,13 +6,22 @@ Werkt owns automation definitions, triggers, durable events, revision history, q
 
 Agents upload a deterministic package to the management API. Werkt verifies the digest while streaming the bounded body to disk, safely extracts it into private staging, and records an idempotent `queued` deployment. A lease-backed worker then advances it through `validating`, `building`, and `activating`. Expired leases can be reacquired after a worker crash.
 
-The source package stays private to the control plane and is retained after a terminal result so an operator or agent can retry the exact same bytes without uploading a subtly different package. Policy-driven retention later expires old material through a persisted dry-run/apply workflow. Before publication, Werkt hashes the artifact tree and signs a statement binding it to the source and effective images. Activation stores that provenance with the immutable revision, replaces effective triggers, and marks the deployment successful in one transaction, so clients cannot observe an active revision paired with a failed or unfinished job.
+The source package stays private to the control plane and is retained after a terminal result so an operator or agent can retry the exact same bytes without uploading a subtly different package. Policy-driven retention later expires old material through a persisted dry-run/apply workflow. Before publication, Werkt hashes the artifact tree and signs a statement binding it to the source and effective execution environment. Activation stores that provenance with the immutable revision, replaces effective triggers, and marks the deployment successful in one transaction, so clients cannot observe an active revision paired with a failed or unfinished job.
+
+When `runtime.tools` is present, validation resolves its exact versions through
+the built-in catalog. Werkt verifies a local Husker base-image digest and a
+host-provisioned mise binary digest, uploads mise into a secret-free preparation
+VM, installs only catalogued tools with filtered egress, verifies the guest
+platform and tool capabilities, stops the VM, and promotes its root filesystem
+through Husker's image API. The logical inputs and resulting image digest are
+folded into the revision hash and signed provenance before activation. A repeat
+deployment reuses only an image with the expected parent and digest.
 
 ## Build lifecycle
 
 When a manifest defines `runtime.build` or `deployment.checks`, deployment copies the source into a private staging directory before invoking the selected builder. Checks are ordered command arrays with stable IDs and independent timeouts. They run after the optional build and must all pass before activation. The process backend invokes these commands on the Werkt host for trusted local development only. The Husker backend instead:
 
-1. Ensures the digest-pinned `runtime.buildImage` (falling back only to the digest-pinned `runtime.image`) is present in Husker's image catalog under a bounded, deterministic name, then creates a fresh VM from it.
+1. Verifies the revision's prepared `runtime.tools` image digest, or ensures the digest-pinned image escape hatch is present, then creates a fresh VM from it.
 2. Gives the VM an independent hard expiration and `owner: werkt/build/<automation-id>`.
 3. Uploads and extracts the source, then invokes the build and check arrays directly without a shell in the same disposable VM.
 4. Archives the completed guest workspace and downloads it using bounded ranged reads.
@@ -48,7 +57,12 @@ When `execution.state.enabled` is true, Werkt also provides:
 - `WERKT_STATE_VERSION`, the decimal version of that snapshot
 
 The automation may replace the state file with another JSON object of at most
-64 KiB. Werkt reads it only after a zero exit and commits it in the same
+1 MiB by default. Operators can override this with the positive byte count
+`WERKT_MAX_AUTOMATION_STATE_BYTES`; each run receives the effective limit in
+`WERKT_STATE_MAX_BYTES`. Both input and output snapshots use the same limit.
+Lowering the limit below an existing snapshot prevents that automation from
+running until the limit is restored or its state is reduced.
+Werkt reads it only after a zero exit and commits it in the same
 database transaction that marks the run successful. Failed attempts never
 advance state. A compare-and-swap on the supplied version prevents a stale
 attempt from overwriting a newer transition. Stateful manifests must use
@@ -66,7 +80,7 @@ existing artifacts. The underlying files and environment variables remain the
 portable contract for other languages.
 
 After a successful attempt, an automation may write run control of at most 64
-KiB. A deferred continuation is pinned to the same immutable revision
+KiB, not counting approval images (below). A deferred continuation is pinned to the same immutable revision
 and becomes runnable at the declared RFC 3339 time, up to 30 days ahead:
 
 ```json
@@ -74,22 +88,53 @@ and becomes runnable at the declared RFC 3339 time, up to 30 days ahead:
 ```
 
 An approval creates a typed operator task. Fields may be `text`,
-`textarea`, `number`, `boolean`, or `select`; actions are `approve` or `reject`.
-The eventual decision queues a pinned `approval` event rather than mutating or
-re-running the requesting attempt:
+`textarea`, `number`, `boolean`, `select`, or `image`; actions are `approve` or
+`reject`. The eventual decision queues a pinned `approval` event rather than
+mutating or re-running the requesting attempt:
 
 ```json
 {"approval":{"key":"recording-42.publish","title":"Publish recording?","expiresAt":"2026-08-31T18:00:00Z","fields":[{"id":"title","label":"Title","type":"text","required":true}],"actions":[{"id":"approve","label":"Publish","style":"primary","requiresFields":true},{"id":"reject","label":"Skip","style":"neutral"}]}}
 ```
+
+An `image` field shows the reviewer the evidence a decision rests on, such as
+the frame a value was read from. Its `value` is an inline JPEG,
+`data:image/jpeg;base64,` followed by strictly padded base64, of at most 256 KiB
+decoded and 4096 pixels on each side, and an approval's images total at most
+1 MiB. An image that does not decode is refused when the control is read, so
+the inbox never shows a broken one. It is display-only: it
+cannot be `required`, a decision that submits a value for it is refused, and it
+is not repeated in the `approval` event, since the automation already holds it.
+Approval lists omit image values; fetching the single approval returns them.
 
 An automation may request both an approval and one deferred continuation in the
 same control object. This is intended for a durable expiry or escalation step:
 the approval and timer are inserted atomically, and the deferred run must treat
 an already-resolved approval as a stale no-op.
 
+An automation may also request up to eight provider-neutral operator messages.
+Keys must be unique within the run, text is bounded, and priority is `low`,
+`default`, or `high`. Werkt, rather than automation code, selects destinations,
+holds provider credentials, attaches the run link, retries delivery, and audits
+the outcome:
+
+```json
+{"notifications":[{"key":"recording.started","title":"Recording started","body":"The Sunday service recording has started.","priority":"default"}]}
+```
+
+A message opens its run unless the automation names a better place: `url` is
+an absolute HTTPS link without credentials (at most 2048 bytes), and the
+optional `urlTitle` (at most 40 characters) labels it where the provider shows
+a button. Use it for the record the run just changed, so the operator lands
+where a correction is made rather than in a log. Werkt checks the link again
+when it renders the message and falls back to the run for one that fails.
+
+```json
+{"notifications":[{"key":"sermon.published","title":"Sermon published","body":"Archive row 12 now holds this sermon.","url":"https://docs.google.com/spreadsheets/d/EXAMPLE/edit#gid=0&range=A12:D12","urlTitle":"Edit the row"}]}
+```
+
 Control is read and persisted only after a zero exit, in the same database
 transaction as the run result and state commit. A failed attempt therefore
-cannot leave behind a timer or approval. Malformed data, past or overly distant
+cannot leave behind a timer, approval, or notification. Malformed data, past or overly distant
 times, duplicate fields, or undeclared action shapes fail the attempt instead
 of guessing intent.
 
@@ -98,12 +143,21 @@ Standard output and error are redacted against the exact secrets resolved for th
 ## Husker attempt lifecycle
 
 1. Werkt derives a collision-resistant VM name from the run ID and attempt.
-2. It verifies the Ed25519 attestation and current artifact-tree digest before crossing the execution boundary.
-3. It ensures the digest-pinned `runtime.image` is present in Husker's image catalog under a bounded, deterministic name, then creates a VM from it with the requested resources, a manifest-derived network policy, `owner: werkt/<run-id>`, and a hard lifetime covering provisioning, execution, and cleanup grace.
-4. It waits for the guest agent, uploads the compressed immutable artifact in bounded chunks, and extracts it into a fresh guest directory.
-5. It uploads the event, initializes the result, and invokes `runtime.command` without a shell.
-6. It collects bounded logs and the JSON result, then destroys the VM using a cleanup context independent of the run context.
-7. If the worker or control plane disappears, Husker's durable expiration reaper destroys the VM.
+2. For a second or later attempt, it destroys the VM of every earlier attempt of the run, treating one already gone as destroyed. An earlier attempt whose worker lost its lease may still be executing, so if any of those VMs cannot be confirmed gone, this attempt fails before it creates anything.
+3. It verifies the Ed25519 attestation and current artifact-tree digest before crossing the execution boundary.
+4. It verifies the prepared `runtime.tools` image digest (or resolves the pinned OCI escape hatch), then creates a VM from it with the requested resources, a manifest-derived network policy, `owner: werkt/<run-id>`, and a hard lifetime covering provisioning, execution, and cleanup grace. A create whose response is lost still counts as a VM to destroy; only a create Husker refused because the name was taken does not.
+5. It waits for the guest agent, uploads the compressed immutable artifact in bounded chunks, and extracts it into a fresh guest directory.
+6. It uploads the event, initializes the result, and invokes `runtime.command` without a shell.
+7. It collects bounded logs and the JSON result, then destroys the VM using a cleanup context independent of the run context.
+8. If the worker or control plane disappears, Husker's durable expiration reaper destroys the VM.
+
+Werkt retries a Husker request Husker rate-limited after the wait Husker announces, since the limit rejects a request before it is handled. A dropped connection or an unavailable gateway may hide a request Husker already acted on, so those are retried only for reads and deletes. Every retry stays inside the caller's deadline, and a request with no deadline of its own is bounded at five minutes.
+
+When Husker refuses to create an automation's VM to preserve host memory, Werkt puts the run back in its durable queue without spending an execution attempt. It retries after two minutes plus up to 30 seconds of jitter, with a final check due 30 minutes after the first refusal. If Husker still refuses at that check, Werkt marks the run failed, opens one capacity incident per automation, and queues one `run.failed` notification. It audits subsequent failures and sends a recovery notification after the automation next succeeds. Build requests keep their existing retry behavior.
+
+Automations that set `execution.dependencyExitCodes: true` can exit with code `75` when an upstream dependency is temporarily unavailable. Werkt retries this status using the configured retry budget. Exit with code `77` when an upstream credential is rejected. Werkt marks the run failed immediately because retrying the same credential cannot restore access. Other process exit codes use the usual retry policy.
+
+On `SIGTERM` or `SIGINT` the control plane stops accepting API requests and cancels its workers, then waits up to `WERKT_SHUTDOWN_PERIOD` for them to finish. The period is only an upper bound, since a drain usually takes seconds; it has to outlast the Husker cleanup timeout plus the time to record an outcome, and Werkt warns at startup when it does not. A cancelled attempt destroys its VM (the process executor kills the command's whole process group instead) and is released back to the queue for immediate pickup. An interruption never fails a run by itself: the run is picked up again even with no retries left, although the new attempt counts toward the limit, as an attempt reclaimed after a lost lease does. An attempt that finished as shutdown began is recorded as it finished. A service manager must allow more than the shutdown period before killing the process: an attempt it kills is recovered when its lease expires, and its VM is destroyed by the next attempt or by Husker's expiration.
 
 The runtime network policy is part of the immutable manifest. An empty
 `runtime.egress` produces `network: none`. A non-empty policy produces
@@ -127,7 +181,7 @@ the runtime artifact boundary.
 - Build artifacts and runtime results are downloaded in bounded ranges and checked for size or modification changes between chunks.
 - Husker bearer credentials stay in the worker configuration and are never exposed to automation code.
 - Only manifest environment values, explicitly named vault values, and reserved Werkt protocol values are sent to the guest.
-- Transactional automation state is bounded to a 64 KiB JSON object, is never
+- Transactional automation state is bounded to a configurable JSON object (1 MiB by default), is never
   committed from a failed attempt, and cannot be updated by a worker that lost
   its run lease.
 - Runtime VMs are offline unless their immutable manifest contains explicit

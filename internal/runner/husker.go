@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,30 +28,52 @@ import (
 )
 
 const (
-	defaultProvisionTimeout  = 2 * time.Minute
-	defaultCleanupTimeout    = 30 * time.Second
-	defaultUploadChunkSize   = 512 * 1024
+	defaultProvisionTimeout = 2 * time.Minute
+	defaultCleanupTimeout   = 30 * time.Second
+	// Husker permits 1 MiB decoded writes and 120 sensitive writes/minute.
+	// Using the full bounded write avoids exhausting that limit while staging a
+	// checksum-pinned installer such as mise; base64 still fits below Husker's
+	// 2 MiB HTTP request ceiling.
+	defaultUploadChunkSize   = 1024 * 1024
 	defaultDownloadChunkSize = 512 * 1024
 	defaultBuildTimeout      = 15 * time.Minute
 	guestCommandGrace        = 30 * time.Second
 	maxAutomationResultBytes = 16 * 1024 * 1024
+	// A husker request is sent at most this many times. Retries cover a rate
+	// limit on any request and a dropped connection or unavailable gateway on
+	// a request that is safe to repeat.
+	maxHuskerAttempts = 5
+	// Husker's rate limit refills per minute, so it never asks for a longer
+	// wait. A longer Retry-After is returned as the error rather than slept.
+	maxHuskerRetryAfter = time.Minute
+	// defaultRequestCeiling bounds a husker request whose caller set no
+	// deadline, so an unresponsive husker cannot hold a worker forever.
+	defaultRequestCeiling = 5 * time.Minute
 )
 
 type HuskerConfig struct {
-	URL               string
-	Token             string
-	RootFS            string
-	Kernel            string
-	VCPUs             uint32
-	MemoryMiB         uint32
-	BuildNetwork      string
-	BuildTimeout      time.Duration
-	ProvisionTimeout  time.Duration
-	CleanupTimeout    time.Duration
-	UploadChunkSize   int
-	DownloadChunkSize int
-	HTTPClient        *http.Client
-	Secrets           SecretResolver
+	URL                     string
+	Token                   string
+	RootFS                  string
+	Kernel                  string
+	VCPUs                   uint32
+	MemoryMiB               uint32
+	BuildNetwork            string
+	BuildTimeout            time.Duration
+	ProvisionTimeout        time.Duration
+	CleanupTimeout          time.Duration
+	UploadChunkSize         int
+	DownloadChunkSize       int
+	HTTPClient              *http.Client
+	Secrets                 SecretResolver
+	ToolBaseImage           string
+	ToolBaseDigest          string
+	ToolPlatform            string
+	MisePath                string
+	MiseVersion             string
+	MiseDigest              string
+	ToolPrepareTimeout      time.Duration
+	MaxAutomationStateBytes int
 }
 
 type HuskerRunner struct {
@@ -68,8 +91,12 @@ type HuskerRunner struct {
 	downloadChunkSize int
 	client            *http.Client
 	secrets           SecretResolver
+	maxStateBytes     int
 	imageMu           sync.Mutex
 	resolvedImages    map[string]string
+	toolConfig        toolEnvironmentConfig
+	requestCeiling    time.Duration
+	sleep             func(context.Context, time.Duration) error
 }
 
 func NewHuskerRunner(config HuskerConfig) (*HuskerRunner, error) {
@@ -122,11 +149,28 @@ func NewHuskerRunner(config HuskerConfig) (*HuskerRunner, error) {
 		downloadChunkSize: config.DownloadChunkSize,
 		client:            config.HTTPClient,
 		secrets:           config.Secrets,
+		maxStateBytes:     automationStateLimit(config.MaxAutomationStateBytes),
 		resolvedImages:    make(map[string]string),
+		toolConfig: toolEnvironmentConfig{
+			BaseImage: config.ToolBaseImage, BaseDigest: config.ToolBaseDigest,
+			Platform: config.ToolPlatform, MisePath: config.MisePath,
+			MiseVersion: config.MiseVersion, MiseDigest: config.MiseDigest,
+			PrepareTimeout: config.ToolPrepareTimeout,
+		},
+		requestCeiling: defaultRequestCeiling,
+		sleep:          sleepContext,
 	}, nil
 }
 
 func (r *HuskerRunner) PinImages(value domain.Manifest) (domain.Manifest, error) {
+	if len(value.Runtime.Tools) > 0 {
+		resolved, err := resolveToolEnvironment(value.Runtime.Tools, r.toolConfig)
+		if err != nil {
+			return domain.Manifest{}, err
+		}
+		value.Runtime.ResolvedTools = &resolved
+		return value, nil
+	}
 	return provenance.PinHuskerImages(value)
 }
 
@@ -134,15 +178,24 @@ func (r *HuskerRunner) Execute(parent context.Context, run domain.RunnableRun) (
 	if len(run.Manifest.Runtime.Command) == 0 {
 		return Result{}, errors.New("runtime command is empty")
 	}
-	if _, err := provenance.PinHuskerImages(run.Manifest); err != nil {
-		return Result{}, err
-	}
-	rootFS := run.Manifest.Runtime.Image
-	if rootFS == "" {
-		rootFS = r.rootFS
-	}
-	if strings.TrimSpace(rootFS) == "" {
-		return Result{}, errors.New("runtime.image or the husker rootfs fallback is required")
+	toolEnvironment := run.Manifest.Runtime.ResolvedTools
+	rootFS := ""
+	if len(run.Manifest.Runtime.Tools) > 0 {
+		if toolEnvironment == nil {
+			return Result{}, errors.New("runtime.tools revision is missing its resolved environment")
+		}
+		rootFS = toolEnvironment.Image
+	} else {
+		if _, err := provenance.PinHuskerImages(run.Manifest); err != nil {
+			return Result{}, err
+		}
+		rootFS = run.Manifest.Runtime.Image
+		if rootFS == "" {
+			rootFS = r.rootFS
+		}
+		if strings.TrimSpace(rootFS) == "" {
+			return Result{}, errors.New("runtime.image or the husker rootfs fallback is required")
+		}
 	}
 	resolved, err := resolveRuntimeEnvironment(parent, r.secrets, run.Manifest.Runtime)
 	if err != nil {
@@ -159,7 +212,7 @@ func (r *HuskerRunner) Execute(parent context.Context, run domain.RunnableRun) (
 	}
 
 	identity := executionIdentity(run)
-	vmName := "werkt-" + identity
+	vmName := attemptVMName(run.ID, run.Attempt)
 	guestRoot := "/tmp/werkt-" + identity
 	archivePath := guestRoot + ".tar.gz"
 	workspacePath := guestRoot + "/work"
@@ -172,15 +225,24 @@ func (r *HuskerRunner) Execute(parent context.Context, run domain.RunnableRun) (
 
 	provisionContext, cancelProvision := context.WithTimeout(parent, r.provisionTimeout)
 	defer cancelProvision()
-	rootFS, err = r.ensureOCIImage(provisionContext, rootFS)
-	if err != nil {
-		return Result{}, fmt.Errorf("prepare husker runtime image: %w", err)
+	if toolEnvironment != nil {
+		if err := r.verifyToolImage(provisionContext, toolEnvironment); err != nil {
+			return Result{}, err
+		}
+	} else {
+		rootFS, err = r.ensureOCIImage(provisionContext, rootFS)
+		if err != nil {
+			return Result{}, fmt.Errorf("prepare husker runtime image: %w", err)
+		}
 	}
 	network := runtimeNetwork(run.Manifest.Runtime)
-	if err := r.createVM(provisionContext, vmName, "werkt/"+run.ID, rootFS, network, run.Manifest.Runtime.Egress, lifetime); err != nil {
+	err = r.createVM(provisionContext, vmName, "werkt/"+run.ID, rootFS, network, run.Manifest.Runtime.Egress, lifetime, true)
+	if mayOwnVM(err) {
+		defer r.cleanupVM(vmName) //nolint:errcheck // cleanupVM logs its own failure; husker's expiry is the backstop
+	}
+	if err != nil {
 		return Result{}, fmt.Errorf("create husker VM: %w", err)
 	}
-	defer r.cleanupVM(vmName)
 
 	if err := r.waitReady(provisionContext, vmName); err != nil {
 		return Result{}, fmt.Errorf("wait for husker VM: %w", err)
@@ -217,7 +279,7 @@ func (r *HuskerRunner) Execute(parent context.Context, run domain.RunnableRun) (
 		if len(state) == 0 {
 			state = json.RawMessage(`{}`)
 		}
-		if _, err := validateAutomationState(state); err != nil {
+		if _, err := validateAutomationState(state, r.maxStateBytes); err != nil {
 			return Result{}, fmt.Errorf("initialize automation state: %w", err)
 		}
 		if err := r.uploadFile(provisionContext, vmName, statePath, state, 0o600); err != nil {
@@ -226,9 +288,10 @@ func (r *HuskerRunner) Execute(parent context.Context, run domain.RunnableRun) (
 	}
 	cancelProvision()
 
-	executionContext, cancelExecution := context.WithTimeout(parent, runtimeTimeout+guestCommandGrace)
+	executionContext, cancelExecution := withAttemptTimeout(parent, runtimeTimeout+guestCommandGrace)
 	defer cancelExecution()
 	command := run.Manifest.Runtime.Command
+	resolved.values["WERKT_STATE_MAX_BYTES"] = fmt.Sprint(r.maxStateBytes)
 	response, executeErr := r.exec(executionContext, vmName, execRequest{
 		Command:    command[0],
 		Args:       command[1:],
@@ -247,14 +310,17 @@ func (r *HuskerRunner) Execute(parent context.Context, run domain.RunnableRun) (
 	if executeErr != nil {
 		executeErr = redactor.Error(executeErr)
 		if executionContext.Err() != nil {
-			return Result{Logs: logs}, fmt.Errorf("automation exceeded timeout %s: %w", runtimeTimeout, executionContext.Err())
+			return Result{Logs: logs}, attemptEnded(executionContext, runtimeTimeout)
 		}
 		return Result{Logs: logs}, fmt.Errorf("execute automation in husker VM: %w", executeErr)
 	}
 	if response.ExitCode == 124 {
-		return Result{Logs: logs}, fmt.Errorf("automation exceeded timeout %s", runtimeTimeout)
+		return Result{Logs: logs}, fmt.Errorf("automation exceeded timeout %s: %w", runtimeTimeout, domain.ErrRunTimeout)
 	}
 	if response.ExitCode != 0 {
+		if reason := automationExitReason(run.Manifest.Execution, response.ExitCode); reason != nil {
+			return Result{Logs: logs}, fmt.Errorf("automation process exited with code %d: %w", response.ExitCode, reason)
+		}
 		return Result{Logs: logs}, fmt.Errorf("automation process exited with code %d", response.ExitCode)
 	}
 
@@ -275,11 +341,11 @@ func (r *HuskerRunner) Execute(parent context.Context, run domain.RunnableRun) (
 		return Result{Logs: logs}, err
 	}
 	if statePath != "" {
-		stateJSON, err := r.readFileLimited(executionContext, vmName, statePath, MaxAutomationStateBytes)
+		stateJSON, err := r.readFileLimited(executionContext, vmName, statePath, uint64(r.maxStateBytes))
 		if err != nil {
 			return Result{Logs: logs}, fmt.Errorf("read automation state: %w", err)
 		}
-		result.State, err = validateAutomationState(stateJSON)
+		result.State, err = validateAutomationState(stateJSON, r.maxStateBytes)
 		if err != nil {
 			return Result{Logs: logs}, err
 		}
@@ -358,7 +424,7 @@ func verifyHuskerImage(image imageResponse, name, reference string) error {
 	return nil
 }
 
-func (r *HuskerRunner) createVM(ctx context.Context, name, owner, rootFS, network string, egress []domain.EgressRule, lifetime time.Duration) error {
+func (r *HuskerRunner) createVM(ctx context.Context, name, owner, rootFS, network string, egress []domain.EgressRule, lifetime time.Duration, deferOnCapacity bool) error {
 	policy := make([]egressRuleRequest, len(egress))
 	for index, rule := range egress {
 		policy[index] = egressRuleRequest{
@@ -378,7 +444,24 @@ func (r *HuskerRunner) createVM(ctx context.Context, name, owner, rootFS, networ
 		ExpiresAfterSecs: durationSeconds(lifetime),
 		Owner:            owner,
 	}
-	return r.doJSON(ctx, http.MethodPost, "/v1/vms", request, http.StatusCreated, nil)
+	return r.sendJSONWithRetries(ctx, http.MethodPost, "/v1/vms", request, http.StatusCreated, nil, deferOnCapacity)
+}
+
+func huskerMemoryRefusal(err error) bool {
+	var apiErr *huskerAPIError
+	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusTooManyRequests && apiErr.Kind == "host_memory_reserve"
+}
+
+// mayOwnVM reports whether a VM may exist under the name a create request
+// asked for. A create that failed after reaching husker, or whose response was
+// lost, can still have made the VM. A capacity refusal happens before VM
+// creation, and an already taken name belongs to another request.
+func mayOwnVM(createErr error) bool {
+	if huskerMemoryRefusal(createErr) {
+		return false
+	}
+	var apiErr *huskerAPIError
+	return !errors.As(createErr, &apiErr) || apiErr.StatusCode != http.StatusConflict || apiErr.Kind != "vm_already_exists"
 }
 
 func (r *HuskerRunner) waitReady(ctx context.Context, name string) error {
@@ -494,31 +577,144 @@ func (r *HuskerRunner) exec(ctx context.Context, vmName string, request execRequ
 	return response, err
 }
 
-func (r *HuskerRunner) cleanupVM(name string) {
+// cleanupVM removes a VM this runner created. It runs on a fresh context so a
+// cancelled run still removes its VM, and it logs its own failure because it
+// usually runs deferred.
+func (r *HuskerRunner) cleanupVM(name string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), r.cleanupTimeout)
 	defer cancel()
+	if _, err := r.deleteVM(ctx, name); err != nil {
+		slog.Error("husker VM cleanup failed; husker's expiry will remove it", "vm", name, "error", err)
+		return err
+	}
+	return nil
+}
+
+// deleteVM removes a VM and reports whether one existed. A VM that is already
+// gone is not an error.
+func (r *HuskerRunner) deleteVM(ctx context.Context, name string) (bool, error) {
 	err := r.doJSON(ctx, http.MethodDelete, vmPath(name), nil, http.StatusNoContent, nil)
 	var apiErr *huskerAPIError
-	notFound := errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound
-	if err != nil && !notFound {
-		slog.Warn("husker VM cleanup failed; durable expiration will retry cleanup", "vm", name, "error", err)
+	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// ReapPriorAttempts removes the VMs of every earlier attempt of a run. An
+// attempt whose worker stopped without cleaning up, or lost its lease while
+// still executing, leaves its VM behind, and a live one would go on running
+// the automation beside this attempt. The attempt proceeds only once every
+// earlier VM is confirmed gone.
+func (r *HuskerRunner) ReapPriorAttempts(parent context.Context, run domain.RunnableRun) error {
+	ctx, cancel := context.WithTimeout(parent, r.cleanupTimeout)
+	defer cancel()
+	for attempt := 1; attempt < run.Attempt; attempt++ {
+		name := attemptVMName(run.ID, attempt)
+		removed, err := r.deleteVM(ctx, name)
+		if err != nil {
+			return fmt.Errorf("remove VM %s left by attempt %d: %w", name, attempt, err)
+		}
+		if removed {
+			slog.Warn("removed husker VM left by an earlier attempt", "run", run.ID, "attempt", run.Attempt, "vm", name, "vm_attempt", attempt)
+		}
+	}
+	return nil
+}
+
+// doJSON sends one husker API call, retrying it within the caller's deadline
+// when that is safe. Husker rejects a rate-limited request before handling it,
+// so rate limits are retried after the wait husker announces. A
+// dropped connection or an unavailable gateway may hide a request husker
+// already acted on, so those are retried only for GET and DELETE, which can be
+// repeated without effect.
+func (r *HuskerRunner) doJSON(ctx context.Context, method, path string, requestBody any, expectedStatus int, responseBody any) error {
+	return r.sendJSONWithRetries(ctx, method, path, requestBody, expectedStatus, responseBody, false)
+}
+
+func (r *HuskerRunner) sendJSONWithRetries(ctx context.Context, method, path string, requestBody any, expectedStatus int, responseBody any, deferOnCapacity bool) error {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, r.requestCeiling)
+		defer cancel()
+	}
+	var encoded []byte
+	if requestBody != nil {
+		var err error
+		if encoded, err = json.Marshal(requestBody); err != nil {
+			return err
+		}
+	}
+	for attempt := 1; ; attempt++ {
+		err := r.sendJSON(ctx, method, path, encoded, expectedStatus, responseBody)
+		// A scheduled run can wait in the durable queue. Other callers retry here.
+		if deferOnCapacity && huskerMemoryRefusal(err) {
+			return withContextErr(ctx, fmt.Errorf("%w: %w", domain.ErrRunnerCapacity, err))
+		}
+		delay, retry := r.retryDelay(ctx, method, attempt, err)
+		if !retry {
+			return withContextErr(ctx, err)
+		}
+		slog.Warn("retrying husker request", "method", method, "path", path, "attempt", attempt, "delay", delay, "error", err)
+		if sleepErr := r.sleep(ctx, delay); sleepErr != nil {
+			return withContextErr(ctx, err)
+		}
 	}
 }
 
-func (r *HuskerRunner) doJSON(ctx context.Context, method, path string, requestBody any, expectedStatus int, responseBody any) error {
-	var body io.Reader
-	if requestBody != nil {
-		encoded, err := json.Marshal(requestBody)
-		if err != nil {
-			return err
+// withContextErr adds the context's error to a request error when the context
+// ended first, so a caller can tell a request cut short by cancellation from
+// one husker refused, even when the last response was a refusal.
+func withContextErr(ctx context.Context, err error) error {
+	contextErr := ctx.Err()
+	if err == nil || contextErr == nil || errors.Is(err, contextErr) {
+		return err
+	}
+	return errors.Join(err, contextErr)
+}
+
+func (r *HuskerRunner) retryDelay(ctx context.Context, method string, attempt int, err error) (time.Duration, bool) {
+	if err == nil || attempt >= maxHuskerAttempts || ctx.Err() != nil {
+		return 0, false
+	}
+	backoff := time.Duration(1<<(attempt-1)) * time.Second
+	delay := time.Duration(0)
+	var apiErr *huskerAPIError
+	var transportErr *huskerTransportError
+	idempotent := method == http.MethodGet || method == http.MethodDelete
+	switch {
+	case errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusTooManyRequests:
+		delay = backoff
+		if apiErr.RetryAfter > 0 {
+			delay = apiErr.RetryAfter
 		}
+		if delay > maxHuskerRetryAfter {
+			return 0, false
+		}
+	case errors.As(err, &apiErr) && idempotent && (apiErr.StatusCode == http.StatusBadGateway ||
+		apiErr.StatusCode == http.StatusServiceUnavailable || apiErr.StatusCode == http.StatusGatewayTimeout):
+		delay = backoff
+	case errors.As(err, &transportErr) && idempotent:
+		delay = backoff
+	default:
+		return 0, false
+	}
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= delay {
+		return 0, false
+	}
+	return delay, true
+}
+
+func (r *HuskerRunner) sendJSON(ctx context.Context, method, path string, encoded []byte, expectedStatus int, responseBody any) error {
+	var body io.Reader
+	if encoded != nil {
 		body = bytes.NewReader(encoded)
 	}
 	request, err := http.NewRequestWithContext(ctx, method, r.baseURL+path, body)
 	if err != nil {
 		return err
 	}
-	if requestBody != nil {
+	if encoded != nil {
 		request.Header.Set("Content-Type", "application/json")
 	}
 	if r.token != "" {
@@ -526,12 +722,16 @@ func (r *HuskerRunner) doJSON(ctx context.Context, method, path string, requestB
 	}
 	response, err := r.client.Do(request)
 	if err != nil {
-		return err
+		return &huskerTransportError{err: err}
 	}
 	defer response.Body.Close() //nolint:errcheck // closing a read-only response body cannot change the result
 	if response.StatusCode != expectedStatus {
 		payload, _ := io.ReadAll(io.LimitReader(response.Body, 1024*1024))
-		apiErr := &huskerAPIError{StatusCode: response.StatusCode, Message: strings.TrimSpace(string(payload))}
+		apiErr := &huskerAPIError{
+			StatusCode: response.StatusCode,
+			Message:    strings.TrimSpace(string(payload)),
+			RetryAfter: parseRetryAfter(response.Header.Get("Retry-After")),
+		}
 		var envelope struct {
 			Kind    string `json:"kind"`
 			Message string `json:"message"`
@@ -552,6 +752,27 @@ func (r *HuskerRunner) doJSON(ctx context.Context, method, path string, requestB
 		return fmt.Errorf("decode husker response: %w", err)
 	}
 	return nil
+}
+
+// parseRetryAfter reads the delay-seconds form husker sends. Anything else
+// yields zero, which falls back to exponential backoff.
+func parseRetryAfter(value string) time.Duration {
+	seconds, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil || seconds <= 0 {
+		return 0
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+func sleepContext(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func archiveDirectory(directory string) ([]byte, error) {
@@ -623,8 +844,22 @@ func archiveDirectory(directory string) ([]byte, error) {
 }
 
 func executionIdentity(run domain.RunnableRun) string {
-	digest := sha256.Sum256([]byte(fmt.Sprintf("%s:%d", run.ID, run.Attempt)))
+	return attemptIdentity(run.ID, run.Attempt)
+}
+
+func attemptIdentity(runID string, attempt int) string {
+	digest := sha256.Sum256([]byte(fmt.Sprintf("%s:%d", runID, attempt)))
 	return hex.EncodeToString(digest[:8])
+}
+
+// attemptVMName is the name of the VM an attempt of a run executes in.
+func attemptVMName(runID string, attempt int) string {
+	return "werkt-" + attemptIdentity(runID, attempt)
+}
+
+// NormalizeRunLogPaths replaces the attempt-specific working directory in a diagnostic.
+func NormalizeRunLogPaths(logs, runID string, attempt int) string {
+	return strings.ReplaceAll(logs, "/tmp/"+attemptVMName(runID, attempt)+"/", "<workspace>/")
 }
 
 func vmPath(name string) string {
@@ -670,8 +905,11 @@ type importOCIImageRequest struct {
 }
 
 type imageResponse struct {
-	Name       string `json:"name"`
-	SourcePath string `json:"source_path"`
+	Name          string `json:"name"`
+	SourcePath    string `json:"source_path"`
+	Kind          string `json:"kind"`
+	ContentDigest string `json:"content_digest"`
+	ParentImage   string `json:"parent_image"`
 }
 
 type egressRuleRequest struct {
@@ -716,6 +954,7 @@ type huskerAPIError struct {
 	StatusCode int
 	Kind       string
 	Message    string
+	RetryAfter time.Duration
 }
 
 func (e *huskerAPIError) Error() string {
@@ -724,3 +963,13 @@ func (e *huskerAPIError) Error() string {
 	}
 	return fmt.Sprintf("husker API returned %d: %s", e.StatusCode, e.Message)
 }
+
+// huskerTransportError is a request that got no HTTP response at all, so
+// whether husker acted on it is unknown.
+type huskerTransportError struct {
+	err error
+}
+
+func (e *huskerTransportError) Error() string { return e.err.Error() }
+
+func (e *huskerTransportError) Unwrap() error { return e.err }

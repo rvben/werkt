@@ -25,6 +25,13 @@ type Executor interface {
 	Execute(context.Context, domain.RunnableRun) (Result, error)
 }
 
+// AttemptReaper is implemented by an executor whose attempts can outlive the
+// worker that started them. Before a later attempt runs, it removes whatever
+// the earlier attempts of the same run left behind.
+type AttemptReaper interface {
+	ReapPriorAttempts(context.Context, domain.RunnableRun) error
+}
+
 type ArtifactVerifier interface {
 	Verify(string, domain.ArtifactProvenance) error
 }
@@ -42,6 +49,11 @@ func (e *verifyingExecutor) Execute(ctx context.Context, run domain.RunnableRun)
 	if e.next == nil || e.verifier == nil {
 		return Result{}, errors.New("artifact verification is not configured")
 	}
+	if reaper, ok := e.next.(AttemptReaper); ok && run.Attempt > 1 {
+		if err := reaper.ReapPriorAttempts(ctx, run); err != nil {
+			return Result{}, fmt.Errorf("remove earlier attempts: %w", err)
+		}
+	}
 	if err := e.verifier.Verify(run.ArtifactPath, run.Provenance); err != nil {
 		return Result{}, fmt.Errorf("verify automation artifact: %w", err)
 	}
@@ -55,9 +67,25 @@ type Result struct {
 	Control domain.RunControl
 }
 
-const MaxAutomationStateBytes = 64 * 1024
-const MaxRunControlBytes = 64 * 1024
+// DefaultMaxAutomationStateBytes bounds snapshot memory and database writes.
+// Operators can raise it when an automation needs a larger working set.
+const DefaultMaxAutomationStateBytes = 1 << 20
+
+func automationStateLimit(configured int) int {
+	if configured > 0 {
+		return configured
+	}
+	return DefaultMaxAutomationStateBytes
+}
+
+// maxRunControlTextBytes bounds everything in a run control except approval
+// images, which have their own budget. MaxRunControlBytes is what a control
+// file may hold before it is parsed: both budgets, plus room for the data URI
+// prefix and padding of up to 16 image fields.
+const maxRunControlTextBytes = 64 * 1024
+const MaxRunControlBytes = maxRunControlTextBytes + domain.MaxApprovalImagesBytes/3*4 + 16*64
 const maxContinuationDelay = 30 * 24 * time.Hour
+const maxNotificationsPerRun = 8
 
 var controlIdentifier = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$`)
 
@@ -92,6 +120,47 @@ func validateRunControl(value []byte, now time.Time) (domain.RunControl, error) 
 			return domain.RunControl{}, err
 		}
 	}
+	if len(value)-approvalImageEncodedBytes(value) > maxRunControlTextBytes {
+		return domain.RunControl{}, fmt.Errorf("run control exceeds %d bytes besides approval images", maxRunControlTextBytes)
+	}
+	if len(control.Notifications) > maxNotificationsPerRun {
+		return domain.RunControl{}, fmt.Errorf("notifications accepts at most %d messages", maxNotificationsPerRun)
+	}
+	notificationKeys := make(map[string]struct{}, len(control.Notifications))
+	for index := range control.Notifications {
+		notification := &control.Notifications[index]
+		if !controlIdentifier.MatchString(notification.Key) {
+			return domain.RunControl{}, errors.New("notification.key is invalid")
+		}
+		if _, exists := notificationKeys[notification.Key]; exists {
+			return domain.RunControl{}, errors.New("notification keys must be unique")
+		}
+		notificationKeys[notification.Key] = struct{}{}
+		notification.Title = strings.TrimSpace(notification.Title)
+		notification.Body = strings.TrimSpace(notification.Body)
+		if notification.Title == "" || len([]rune(notification.Title)) > 120 {
+			return domain.RunControl{}, errors.New("notification.title must contain at most 120 characters")
+		}
+		if notification.Body == "" || len([]rune(notification.Body)) > 1000 {
+			return domain.RunControl{}, errors.New("notification.body must contain at most 1000 characters")
+		}
+		if notification.Priority == "" {
+			notification.Priority = "default"
+		}
+		switch notification.Priority {
+		case "low", "default", "high":
+		default:
+			return domain.RunControl{}, errors.New("notification.priority must be low, default, or high")
+		}
+		notification.URL = strings.TrimSpace(notification.URL)
+		notification.URLTitle = strings.TrimSpace(notification.URLTitle)
+		if err := domain.ValidateNotificationLink(notification.URL); err != nil {
+			return domain.RunControl{}, err
+		}
+		if err := domain.ValidateNotificationLinkLabel(notification.URLTitle, notification.URL); err != nil {
+			return domain.RunControl{}, err
+		}
+	}
 	return control, nil
 }
 
@@ -112,6 +181,7 @@ func validateApprovalRequest(value domain.ApprovalRequest, now time.Time) error 
 		return errors.New("approval accepts at most 16 fields and requires one to four actions")
 	}
 	fields := make(map[string]struct{}, len(value.Fields))
+	imageBytes := 0
 	for _, field := range value.Fields {
 		if !controlIdentifier.MatchString(field.ID) {
 			return errors.New("approval field id is invalid")
@@ -128,6 +198,24 @@ func validateApprovalRequest(value domain.ApprovalRequest, now time.Time) error 
 			if len(field.Options) > 0 {
 				return errors.New("approval field options require type select")
 			}
+		case "image":
+			if len(field.Options) > 0 {
+				return errors.New("approval field options require type select")
+			}
+			if field.Required {
+				return errors.New("approval image fields are display-only and cannot be required")
+			}
+			if field.Value == nil {
+				return errors.New("approval image fields require a value")
+			}
+			image, err := domain.DecodeApprovalImage(field.Value)
+			if err != nil {
+				return err
+			}
+			imageBytes += len(image)
+			if imageBytes > domain.MaxApprovalImagesBytes {
+				return fmt.Errorf("approval images must together be at most %d bytes", domain.MaxApprovalImagesBytes)
+			}
 		case "select":
 			if len(field.Options) == 0 || len(field.Options) > 32 {
 				return errors.New("approval select fields require one to 32 options")
@@ -143,7 +231,7 @@ func validateApprovalRequest(value domain.ApprovalRequest, now time.Time) error 
 				seenOptions[option] = struct{}{}
 			}
 		default:
-			return errors.New("approval field type must be text, textarea, number, boolean, or select")
+			return errors.New("approval field type must be text, textarea, number, boolean, select, or image")
 		}
 		if field.Value != nil {
 			switch field.Type {
@@ -187,6 +275,31 @@ func validateApprovalRequest(value domain.ApprovalRequest, now time.Time) error 
 	return nil
 }
 
+// approvalImageEncodedBytes is how much of a run control the approval's image
+// values take up as spelled in the control file, escapes included, so an
+// encoder that escapes more than it must is not charged for it against the
+// text budget.
+func approvalImageEncodedBytes(value []byte) int {
+	var raw struct {
+		Approval *struct {
+			Fields []struct {
+				Type  string          `json:"type"`
+				Value json.RawMessage `json:"value"`
+			} `json:"fields"`
+		} `json:"approval"`
+	}
+	if json.Unmarshal(value, &raw) != nil || raw.Approval == nil {
+		return 0
+	}
+	total := 0
+	for _, field := range raw.Approval.Fields {
+		if field.Type == "image" {
+			total += len(field.Value)
+		}
+	}
+	return total
+}
+
 func contains(values []string, target string) bool {
 	for _, value := range values {
 		if value == target {
@@ -196,9 +309,9 @@ func contains(values []string, target string) bool {
 	return false
 }
 
-func validateAutomationState(value []byte) (json.RawMessage, error) {
-	if len(value) > MaxAutomationStateBytes {
-		return nil, fmt.Errorf("automation state exceeds %d bytes", MaxAutomationStateBytes)
+func validateAutomationState(value []byte, maxBytes int) (json.RawMessage, error) {
+	if len(value) > maxBytes {
+		return nil, fmt.Errorf("automation state exceeds %d bytes", maxBytes)
 	}
 	var object map[string]any
 	if err := json.Unmarshal(value, &object); err != nil || object == nil {
@@ -262,8 +375,11 @@ func resolveRuntimeEnvironment(ctx context.Context, resolver SecretResolver, run
 }
 
 func promotionEnvironment(runtime domain.Runtime) map[string]string {
-	values := make(map[string]string, len(runtime.Environment)+1)
+	values := make(map[string]string, len(runtime.Environment)+8)
 	for key, value := range runtime.Environment {
+		values[key] = value
+	}
+	for key, value := range toolRuntimeEnvironment(runtime.ResolvedTools) {
 		values[key] = value
 	}
 	if runtime.Language == "python" {
@@ -325,4 +441,39 @@ func (r logRedactor) Error(err error) error {
 		return nil
 	}
 	return errors.New(r.Redact(err.Error()))
+}
+
+// errAttemptTimeout is the cause an attempt's own deadline carries, so a
+// deadline inherited from the caller is not reported as the automation's.
+var errAttemptTimeout = errors.New("attempt timeout")
+
+// withAttemptTimeout bounds an attempt by its own timeout.
+func withAttemptTimeout(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeoutCause(parent, timeout, errAttemptTimeout)
+}
+
+// attemptEnded reports why ctx stopped an attempt: its own timeout, or an
+// interruption from outside it, such as the control plane shutting down or a
+// deadline set by the caller.
+func attemptEnded(ctx context.Context, timeout time.Duration) error {
+	if errors.Is(context.Cause(ctx), errAttemptTimeout) {
+		return fmt.Errorf("automation exceeded timeout %s: %w: %w", timeout, domain.ErrRunTimeout, ctx.Err())
+	}
+	return fmt.Errorf("automation interrupted: %w", ctx.Err())
+}
+
+// Automation commands may use the standard temporary-failure and permission
+// exit statuses to describe an upstream dependency failure.
+func automationExitReason(execution domain.Execution, code int) error {
+	if !execution.DependencyExitCodes {
+		return nil
+	}
+	switch code {
+	case 75:
+		return domain.ErrUpstreamUnavailable
+	case 77:
+		return domain.ErrUpstreamAuthentication
+	default:
+		return nil
+	}
 }

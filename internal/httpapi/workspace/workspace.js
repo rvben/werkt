@@ -40,6 +40,7 @@
   const runIdempotency = document.querySelector("#run-idempotency");
   const runTargetAutomation = document.querySelector("#run-target-automation");
   const runTargetRevision = document.querySelector("#run-target-revision");
+  const runTargetVersion = document.querySelector("#run-target-version");
   const runTargetLifecycle = document.querySelector("#run-target-lifecycle");
   const runTargetEnvironment = document.querySelector("#run-target-environment");
   const runTargetInstance = document.querySelector("#run-target-instance");
@@ -67,8 +68,12 @@
   const approvalActions = document.querySelector("#approval-actions");
   const approvalError = document.querySelector("#approval-error");
   const approvalNavCount = document.querySelector("#approval-nav-count");
+  const imageDialog = document.querySelector("#image-dialog");
+  const imageDialogTitle = document.querySelector("#image-dialog-title");
+  const imageDialogImage = document.querySelector("#image-dialog-image");
   const receiptRegion = document.querySelector("#receipt-region");
   const toastRegion = document.querySelector("#toast-region");
+  const draftingEnabled = window.WERKT_CONFIG?.draftingEnabled === true;
 
   const HISTORY_LIMIT = 100;
   const views = new Set(["automations", "approvals", "runs", "deployments", "audit"]);
@@ -76,6 +81,9 @@
   const runStatuses = new Set(["all", "queued", "running", "succeeded", "failed"]);
   const deploymentStatuses = new Set(["all", "in-progress", "succeeded", "failed"]);
   const approvalStatuses = new Set(["all", "pending", "approved", "rejected", "expired"]);
+  let flowLayoutObserver = null;
+  let flowSourceScrollCleanup = null;
+  let flowLayoutFrame = 0;
   let workspaceRequest = 0;
   let detailRequest = 0;
   let workspaceController = null;
@@ -369,7 +377,7 @@
     const scope = currentScope();
     scopeEnvironment.textContent = scope.environment;
     scopeInstance.textContent = scope.instance;
-    scopeActor.textContent = scope.actor;
+    scopeActor.textContent = state.auth.authenticated ? identityLabel() : (state.token ? "Agent token" : "Local session");
     operatorScope.title = `${scope.environment} · ${scope.instance} · ${scope.actor}`;
   }
 
@@ -606,6 +614,7 @@
     });
     const failedCount = state.automations.filter((automation) => automationHealth(automation).needsAttention).length;
     failedFilterCount.textContent = failedCount;
+    failedFilterCount.hidden = failedCount === 0;
     const automations = filteredAutomations();
     const projectCount = new Set(automations.map((automation) => automation.project)).size;
     inventoryResults.textContent = state.enabledFilter === "failed"
@@ -614,7 +623,7 @@
     if (!automations.length) {
       inventoryList.innerHTML = state.automations.length
         ? `<div class="empty-state"><div class="empty-state-inner"><span class="empty-symbol">${icon("search")}</span><h2>No matching automations</h2><p>Adjust the search or lifecycle filter to restore the inventory.</p></div></div>`
-        : `<div class="empty-state"><div class="empty-state-inner"><span class="empty-symbol">${icon("bolt")}</span><h2>No automations yet</h2><p>Deploy a package to create the first immutable revision.</p></div></div>`;
+        : `<div class="empty-state"><div class="empty-state-inner"><span class="empty-symbol">${icon("bolt")}</span><h2>No automations yet</h2><p>Draft a new automation or deploy an existing package.</p></div></div>`;
       return;
     }
     const projects = new Map();
@@ -645,11 +654,11 @@
     return `<button class="inventory-item${selected ? " is-selected" : ""}" type="button" data-automation="${escapeHTML(automation.id)}" ${selected ? 'aria-current="true"' : ""} aria-label="${escapeHTML(automation.id)}, ${escapeHTML(health.label)}" aria-keyshortcuts="ArrowUp ArrowDown Home End Enter" title="${escapeHTML(automation.description || automation.id)}">
       <span class="status-dot ${health.className}" aria-hidden="true"></span>
       <span><span class="inventory-name">${escapeHTML(automation.id)}</span><span class="inventory-meta ${health.className}">${health.htmlLabel}</span></span>
-      <span class="revision-pill mono">${escapeHTML(shortID(automation.activeRevisionId, 7))}</span>
     </button>`;
   }
 
   function renderCurrentView() {
+    disconnectFlowPorts();
     if (state.view === "approvals") renderGlobalApprovals();
     else if (state.view === "runs") renderGlobalRuns();
     else if (state.view === "deployments") renderGlobalDeployments();
@@ -661,7 +670,7 @@
   }
 
   function renderSelectAutomation() {
-    workspaceContent.innerHTML = `<section class="empty-state"><div class="empty-state-inner"><span class="empty-symbol">${icon("bolt")}</span><h2>Select an automation</h2><p>Choose an automation from the inventory to inspect its active revision, triggers, recent runs, and safe operator actions.</p></div></section>`;
+    workspaceContent.innerHTML = `<section class="empty-state"><div class="empty-state-inner"><span class="empty-symbol">${icon("bolt")}</span><h2>Select an automation</h2><p>Choose an automation to see whether it is healthy, what happens next, and whether it needs you.</p></div></section>`;
   }
 
   function showDetailLoading() {
@@ -669,17 +678,98 @@
   }
 
   function renderEmptyWorkspace() {
-    workspaceContent.innerHTML = `<section class="empty-state"><div class="empty-state-inner"><span class="empty-symbol">${icon("bolt")}</span><h2>Deploy the first automation</h2><p>The workspace will organize deployed packages by project and folder. Validation happens before an immutable revision is created.</p><code class="empty-command">werkt deploy ./path/to/automation</code></div></section>`;
+    const draftCommand = `werkt draft --project my-project "Describe one bounded job"`;
+    const deployCommand = "werkt deploy ./path/to/automation";
+    const draftStep = draftingEnabled ? "Turn one bounded job into code and tests." : "Disabled until a TypeSafe API key is configured.";
+    const draftRow = draftingEnabled
+      ? `<div class="command-row"><code class="empty-command">${draftCommand}</code><button class="button button-quiet button-compact" type="button" data-copy-value="${draftCommand}" aria-label="Copy draft command">${icon("copy")}Copy draft</button></div>`
+      : `<div class="command-row"><code class="empty-command">TYPESAFE_API_KEY is not configured</code><button class="button button-quiet button-compact" type="button" disabled data-disabled-reason="missing-key" aria-label="Draft unavailable until a TypeSafe API key is configured">Draft unavailable</button></div>`;
+    const note = draftingEnabled
+      ? "BYOK drafting writes local files only. Nothing becomes active until validation and deployment succeed."
+      : "BYOK drafting is off. Set TYPESAFE_API_KEY in the Werkt environment to enable it; existing packages can still be deployed.";
+    workspaceContent.innerHTML = `<section class="empty-state onboarding-empty"><div class="empty-state-inner"><span class="empty-symbol">${icon("bolt")}</span><h2>Bring your first automation to life</h2><p>Start from an intent or an existing package. Werkt keeps generated code reviewable and every deployed run attributable and recoverable.</p><ol class="onboarding-flow"><li><strong>Draft</strong><span>${draftStep}</span></li><li><strong>Review</strong><span>Inspect permissions, side effects, and assumptions.</span></li><li><strong>Deploy</strong><span>Validate and activate one immutable revision.</span></li></ol><div class="command-stack">${draftRow}<div class="command-row"><code class="empty-command">${deployCommand}</code><button class="button button-quiet button-compact" type="button" data-copy-value="${deployCommand}" aria-label="Copy deployment command">${icon("copy")}Copy deploy</button></div></div><p class="onboarding-note">${note}</p></div></section>`;
+  }
+
+  function actorLabel(actor) {
+    const value = String(actor || "");
+    if (!value) return "Unknown operator";
+    if (value.startsWith("workspace:oidc:")) return "Signed-in operator";
+    if (value.startsWith("system:")) return "Werkt";
+    if (value === "cli" || value.startsWith("cli:")) return "Werkt CLI";
+    if (value.startsWith("workspace:")) return "Workspace operator";
+    return value;
+  }
+
+  function nextEventSummary(triggers, automationEnabled) {
+    if (!automationEnabled) return "Paused until resumed";
+    const enabled = triggers.filter((trigger) => trigger.enabled);
+    const scheduled = enabled.filter((trigger) => trigger.nextFireAt)
+      .sort((left, right) => new Date(left.nextFireAt) - new Date(right.nextFireAt));
+    if (scheduled.length) return `Scheduled ${relativeTimeElement(scheduled[0].nextFireAt)}`;
+    if (enabled.length) return "Waiting for an event";
+    return "No enabled trigger";
+  }
+
+  function executionProtection(execution) {
+    const concurrency = {
+      forbid: "One run at a time",
+      replace: "Newest run takes over",
+      allow: "Runs may overlap",
+    }[execution.concurrency] || "Standard execution";
+    return `${concurrency} · ${execution.timeout || "5m"} limit`;
+  }
+
+  function overviewRuns(runs) {
+    const selected = [];
+    for (const run of runs) {
+      if (run.status === "succeeded") continue;
+      selected.push(run);
+      if (selected.length === 3) break;
+    }
+    for (const run of runs) {
+      if (selected.length === 3) break;
+      if (!selected.includes(run)) selected.push(run);
+    }
+    return selected.sort((left, right) => runs.indexOf(left) - runs.indexOf(right));
+  }
+
+  function runHistorySummary(runs) {
+    if (!runs.length) return "No outcomes recorded yet";
+    const succeeded = runs.filter((run) => run.status === "succeeded").length;
+    const failed = runs.filter((run) => run.status === "failed").length;
+    const active = runs.filter((run) => ["queued", "running"].includes(run.status)).length;
+    const parts = [];
+    if (failed) parts.push(`${failed} ${failed === 1 ? "failure" : "failures"} to review`);
+    if (active) parts.push(`${active} in progress`);
+    if (succeeded) parts.push(`${succeeded} successful`);
+    return `${parts.join(" · ")} in loaded history`;
+  }
+
+  function copyValueButton(value, label) {
+    if (!value) return "";
+    return `<button class="copy-value" type="button" data-copy-value="${escapeHTML(value)}" aria-label="Copy ${escapeHTML(label)}" title="Copy ${escapeHTML(label)}">${icon("copy")}</button>`;
+  }
+
+  function technicalFact(label, value) {
+    const display = value || "Not recorded";
+    return `<div><dt>${escapeHTML(label)}</dt><dd><code>${escapeHTML(display)}</code>${value ? copyValueButton(value, label) : ""}</dd></div>`;
+  }
+
+  function renderAutomationTechnicalDetails(detail, activeRevision, runtime, execution) {
+    return `<details class="technical-disclosure automation-technical"><summary>Technical details</summary><p>Exact immutable identifiers and execution settings for audits, support, and incident response.</p><dl class="technical-grid">${technicalFact("Revision", detail.activeRevisionId)}${technicalFact("Content SHA-256", activeRevision?.contentHash)}${technicalFact("Artifact SHA-256", activeRevision?.provenance?.artifactDigest)}${technicalFact("Runtime", runtime.image || runtime.language || "Local process")}<div><dt>Execution policy</dt><dd>${escapeHTML(execution.concurrency || "allow")} · ${escapeHTML(execution.timeout || "5m timeout")}</dd></div></dl></details>`;
   }
 
   function renderAutomationDetail() {
+    disconnectFlowPorts();
     const detail = state.detail;
     const runtime = detail.manifest?.runtime || {};
     const execution = detail.manifest?.execution || {};
     const activeRevision = detail.revisions?.find((revision) => revision.active) || detail.revisions?.[0];
     const triggers = detail.triggers || [];
-    const recentRuns = state.detailRuns.slice(0, 8);
+    const recentRuns = overviewRuns(state.detailRuns);
     const status = detail.enabled ? "active" : "paused";
+    const latestRun = detail.latestRun || state.detailRuns[0];
+    const health = automationHealth({...detail, latestRun});
     workspaceContent.innerHTML = `<article class="detail-shell">
       <header class="detail-header">
         <button class="icon-button mobile-back" type="button" data-mobile-back aria-label="Back to automation inventory">${icon("arrow-left")}</button>
@@ -688,7 +778,7 @@
           <div class="detail-title"><div class="detail-title-line"><h2>${escapeHTML(detail.id)}</h2><span class="status-badge status-${status}">${detail.enabled ? "Active" : "Paused"}</span></div><p>${escapeHTML(detail.description || "No description is set in this automation's manifest.")}</p></div>
           <div class="detail-actions">
             <button class="button button-quiet" type="button" data-toggle-enabled="${detail.enabled ? "false" : "true"}" ${state.mutating ? "disabled" : ""}>${icon(detail.enabled ? "pause" : "play")}${detail.enabled ? "Pause" : "Resume"}</button>
-            <button class="button button-primary" type="button" data-open-run aria-keyshortcuts="R" ${state.mutating ? "disabled" : ""}>${icon("play")}Run now</button>
+            <button class="button button-primary" type="button" data-open-run aria-keyshortcuts="R" ${state.mutating ? "disabled" : ""}>${icon("play")}Test run</button>
           </div>
         </div>
       </header>
@@ -696,19 +786,21 @@
         <button id="automation-tab-overview" class="tab-button" type="button" role="tab" data-automation-tab="overview" aria-controls="automation-panel-overview" aria-selected="${state.automationTab === "overview"}" tabindex="${state.automationTab === "overview" ? "0" : "-1"}">Overview</button>
         <button id="automation-tab-flow" class="tab-button" type="button" role="tab" data-automation-tab="flow" aria-controls="automation-panel-flow" aria-selected="${state.automationTab === "flow"}" tabindex="${state.automationTab === "flow" ? "0" : "-1"}">Flow</button>
       </nav>
-      <div class="detail-body" id="automation-panel-overview" role="tabpanel" aria-labelledby="automation-tab-overview" tabindex="0" ${state.automationTab === "overview" ? "" : "hidden"}>${state.automationTab === "overview" ? renderAutomationOverview(detail, runtime, execution, activeRevision, triggers, recentRuns) : ""}</div>
+      <div class="detail-body" id="automation-panel-overview" role="tabpanel" aria-labelledby="automation-tab-overview" tabindex="0" ${state.automationTab === "overview" ? "" : "hidden"}>${state.automationTab === "overview" ? renderAutomationOverview(detail, runtime, execution, activeRevision, triggers, recentRuns, health) : ""}</div>
       <div class="detail-body" id="automation-panel-flow" role="tabpanel" aria-labelledby="automation-tab-flow" tabindex="0" ${state.automationTab === "flow" ? "" : "hidden"}>${state.automationTab === "flow" ? renderAutomationFlow(detail, activeRevision, triggers) : ""}</div>
     </article>`;
+    connectFlowPorts();
   }
 
-  function renderAutomationOverview(detail, runtime, execution, activeRevision, triggers, recentRuns) {
+  function renderAutomationOverview(detail, runtime, execution, activeRevision, triggers, recentRuns, health) {
     return `
         <dl class="facts">
-          <div class="fact"><dt>Active revision</dt><dd class="mono" title="${escapeHTML(detail.activeRevisionId)}">${escapeHTML(shortID(detail.activeRevisionId, 16))}</dd></div>
-          <div class="fact"><dt>Runtime</dt><dd title="${escapeHTML(runtime.image || "local process")}">${escapeHTML(runtime.language || "Executable")} · ${escapeHTML(shortID(runtime.image || "local process", 24))}</dd></div>
-          <div class="fact"><dt>Concurrency</dt><dd>${escapeHTML(execution.concurrency || "allow")} · ${escapeHTML(execution.timeout || "5m timeout")}</dd></div>
-          <div class="fact"><dt>Artifact trust</dt><dd class="mono" title="${escapeHTML(activeRevision?.provenance?.artifactDigest || "No attestation")}">${activeRevision?.provenance ? `Attested · ${escapeHTML(shortID(activeRevision.provenance.artifactDigest, 17))}` : "Unattested"}</dd></div>
+          <div class="fact"><dt>Latest outcome</dt><dd class="${health.className}">${health.htmlLabel}</dd></div>
+          <div class="fact"><dt>Next event</dt><dd>${nextEventSummary(triggers, detail.enabled)}</dd></div>
+          <div class="fact"><dt>Current version</dt><dd>${activeRevision?.createdAt ? `Deployed ${relativeTimeElement(activeRevision.createdAt)}` : "Deployment time unavailable"}${activeRevision?.provenance ? ' · <span class="verification-inline">Verified</span>' : " · Not verified"}</dd></div>
+          <div class="fact"><dt>Run safety</dt><dd>${escapeHTML(executionProtection(execution))}</dd></div>
         </dl>
+        ${renderAutomationTechnicalDetails(detail, activeRevision, runtime, execution)}
 
         <section class="workspace-section" aria-labelledby="triggers-heading">
           <div class="section-heading"><div><h3 id="triggers-heading">Triggers</h3><p>${triggers.length} configured event ${triggers.length === 1 ? "source" : "sources"}</p></div></div>
@@ -716,13 +808,13 @@
         </section>
 
         <section class="workspace-section" aria-labelledby="runs-heading">
-          <div class="section-heading"><div><h3 id="runs-heading">Recent runs</h3><p>Newest attempts for this automation · ${escapeHTML(historyScope(state.detailRuns.length))}</p></div><button class="section-link" type="button" data-view-link="runs">Browse recent runs</button></div>
+          <div class="section-heading"><div><h3 id="runs-heading">Run history</h3><p>${escapeHTML(runHistorySummary(state.detailRuns))}</p></div><button class="section-link" type="button" data-view-link="runs">View all runs</button></div>
           ${state.detailRunsError ? `<div class="inline-notice is-error" role="status"><span>${escapeHTML(state.detailRunsError)}</span><button class="button button-quiet button-compact" type="button" data-retry-detail-runs>Try again</button></div>` : ""}
           ${renderRunsTable(recentRuns, true)}
         </section>
 
         <section class="workspace-section" aria-labelledby="revisions-heading">
-          <div class="section-heading"><div><h3 id="revisions-heading">Latest revisions</h3><p>${revisionCountLabel(Math.min(detail.revisions?.length || 0, 8))}</p></div></div>
+          <div class="section-heading"><div><h3 id="revisions-heading">Version history</h3><p>${revisionCountLabel(Math.min(detail.revisions?.length || 0, 5))}</p></div></div>
           ${renderRevisions(detail.revisions || [])}
         </section>
     `;
@@ -737,15 +829,15 @@
     const evidenceLoading = Boolean(live && run && state.flowRunLoading[run.id]);
     const evidenceError = live && run ? state.flowRunErrors[run.id] : "";
     const evidenceReady = Boolean(!live || runDetail);
-    const observedTrigger = evidenceReady ? runDetail?.event?.trigger || null : null;
+    const observedTrigger = live && evidenceReady ? runDetail?.event?.trigger || null : null;
     const runRevision = live && run ? detail.revisions?.find((revision) => revision.id === run.revisionId) || null : activeRevision;
     const historical = Boolean(live && run && run.revisionId !== detail.activeRevisionId);
-    const sourceModel = flowSources(triggers, observedTrigger, runDetail?.event?.metadata || {}, historical);
+    const sourceModel = flowSources(triggers, observedTrigger, live ? runDetail?.event?.metadata || {} : {}, historical);
     const evidence = flowEvidence(detail, runRevision, sourceModel, live ? run : null, {historical, evidenceReady});
     const runOptions = state.detailRuns.map((item) => `<option value="${escapeHTML(item.id)}"${item.id === run?.id ? " selected" : ""}>${escapeHTML(shortID(item.id, 26))} · ${escapeHTML(capitalize(item.status))} · ${escapeHTML(formatDate(item.createdAt))}</option>`).join("");
     return `<section class="flow-view" aria-labelledby="flow-heading">
       <header class="flow-heading">
-        <div><h3 id="flow-heading">Automation flow</h3><p>The code and manifest stay authoritative. This view projects their stable shape and overlays recorded evidence.</p></div>
+        <div><h3 id="flow-heading">Automation flow</h3><p>Follow an event into deployed code, then inspect what the run recorded.</p></div>
         <div class="flow-controls">
           <div class="segmented-control" role="group" aria-label="Flow layer">
             <button type="button" data-flow-layer="definition" aria-pressed="${!live}" class="${!live ? "is-active" : ""}">Definition</button>
@@ -760,36 +852,159 @@
       ${live && state.detailApprovalsError ? `<div class="inline-notice is-error" role="status"><span>${escapeHTML(state.detailApprovalsError)}</span><button class="button button-quiet button-compact" type="button" data-flow-focus="retry-approvals" data-retry-detail-approvals>Retry approval evidence</button></div>` : ""}
       ${historical ? `<div class="inline-notice flow-history-notice" role="status"><span>This run used revision <code>${escapeHTML(run.revisionId)}</code>. The topology still reflects the active manifest; unavailable historical manifest fields are labeled below.</span></div>` : ""}
       ${live && !run ? `<div class="empty-state flow-empty"><div class="empty-state-inner"><h2>No recorded run to overlay</h2><p>Trigger this automation to connect its definition to runtime evidence.</p></div></div>` : `
-      <div class="flow-map${live && evidenceReady ? " has-recorded-path" : ""}" aria-label="${escapeHTML(live && run ? `${evidenceReady ? "Recorded path" : "Run evidence loading"} for run ${run.id}` : `Definition map for ${detail.id}`)}">
+      <div class="flow-workbench">
+      <div class="flow-map${live && evidenceReady ? " has-recorded-path" : ""}" data-flow-live="${live}" aria-label="${escapeHTML(live && run ? `${evidenceReady ? "Recorded path" : "Run evidence loading"} for run ${run.id}` : `Definition map for ${detail.id}`)}">
+        <svg class="flow-wires" aria-hidden="true" focusable="false"></svg>
         <section class="flow-stage flow-sources" aria-labelledby="flow-sources-title">
-          <div class="flow-stage-title"><h4 id="flow-sources-title">Event sources</h4><span>${triggers.length} ${triggers.length === 1 ? "declaration" : "declarations"} in active manifest</span></div>
-          <div class="flow-node-stack">${sourceModel.length ? sourceModel.map((source) => `<button class="flow-node flow-source${source.observed ? " is-observed" : ""}" type="button" data-flow-evidence="${escapeHTML(source.key)}" aria-pressed="${state.flowEvidence === source.key}"><span class="flow-node-icon">${icon(icons[source.type] || "code")}</span><span><strong>${escapeHTML(source.id)}</strong><small>${escapeHTML(source.detail)}</small></span>${source.observed ? '<span class="observed-mark">Observed</span>' : ""}</button>`).join("") : `<div class="flow-node is-muted"><span><strong>No manifest triggers</strong><small>Manual runs remain available</small></span></div>`}</div>
+          <div class="flow-stage-title"><h4 id="flow-sources-title">Event sources</h4><span>${sourceModel.length} ${sourceModel.length === 1 ? "source" : "sources"}</span></div>
+          <div class="flow-node-stack flow-source-list" tabindex="0" role="group" aria-label="Scrollable event sources">${sourceModel.length ? sourceModel.slice().sort((a, b) => Number(b.observed) - Number(a.observed)).map((source) => renderFlowCard({key: source.key, title: source.id, subtitle: flowSourceSummary(source), symbol: icons[source.type] || "code", kind: "source", sourceType: source.type, observed: source.observed, annotation: live && evidenceReady && source.observed ? "Recorded source" : "", port: "out"})).join("") : '<div class="flow-node is-muted"><span><strong>No manifest triggers</strong><small>Manual runs remain available</small></span></div>'}</div>
         </section>
-        <div class="flow-connector" aria-hidden="true"><span></span></div>
+        <div class="flow-link-lane" aria-hidden="true"></div>
         <section class="flow-stage flow-runtime" aria-labelledby="flow-runtime-title">
-          <div class="flow-stage-title"><h4 id="flow-runtime-title">Code revision</h4><span>${live ? "Pinned for run" : "Active definition"}</span></div>
-          <button class="flow-node flow-core${live ? ` status-${statusClass(run.status)}` : ""}" type="button" data-flow-evidence="revision" aria-pressed="${state.flowEvidence === "revision"}">
-            <span class="flow-core-top"><span class="flow-node-icon">${icon("code")}</span><span class="status-badge status-${live ? statusClass(run.status) : (detail.enabled ? "active" : "paused")}">${live ? escapeHTML(capitalize(run.status)) : (detail.enabled ? "Active" : "Paused")}</span></span>
-            <strong>${escapeHTML(shortID(live ? run.revisionId : detail.activeRevisionId, 22))}</strong>
-            <small>${historical ? "Historical runtime manifest unavailable" : `${escapeHTML(detail.manifest?.runtime?.language || "Executable")} · ${escapeHTML(detail.manifest?.execution?.concurrency || "allow")} concurrency`}</small>
-            ${live ? `<span class="flow-run-id mono">${escapeHTML(run.id)}</span>` : `<span class="flow-run-id">Immutable deployed code</span>`}
-          </button>
-        </section>
-        <div class="flow-connector" aria-hidden="true"><span></span></div>
-        <section class="flow-stage flow-evidence" aria-labelledby="flow-evidence-title">
-          <div class="flow-stage-title"><h4 id="flow-evidence-title">Recorded evidence</h4><span>${live ? "This run" : "On every run"}</span></div>
+          <div class="flow-stage-title"><h4 id="flow-runtime-title">Code revision</h4><span>${live ? "Pinned for this run" : "Deployed package"}</span></div>
           <div class="flow-node-stack">
-            <button class="flow-node${live ? " is-observed" : ""}" type="button" data-flow-evidence="record" aria-pressed="${state.flowEvidence === "record"}"><span class="flow-node-icon">${icon("runs")}</span><span><strong>Run record</strong><small>Status, attempts, and duration</small></span></button>
-            <button class="flow-node${live && evidenceReady && run?.logs ? " is-observed" : ""}" type="button" data-flow-evidence="logs" aria-pressed="${state.flowEvidence === "logs"}"><span class="flow-node-icon">${icon("code")}</span><span><strong>Execution logs</strong><small>${live ? (!evidenceReady ? (evidenceError ? "Evidence unavailable" : "Loading run detail…") : (run?.logs ? "Recorded output available" : "No output recorded")) : "stdout and stderr"}</small></span></button>
-            <button class="flow-node${live && evidenceReady && run?.result != null ? " is-observed" : ""}" type="button" data-flow-evidence="output" aria-pressed="${state.flowEvidence === "output"}"><span class="flow-node-icon">${icon("package")}</span><span><strong>Structured result</strong><small>${live ? (!evidenceReady ? (evidenceError ? "Evidence unavailable" : "Loading run detail…") : (run?.result != null ? "Recorded result available" : "No result recorded")) : "JSON result when emitted"}</small></span></button>
+          <button class="flow-node flow-core${live ? ` status-${statusClass(run.status)}` : ""}" type="button" data-flow-evidence="revision" aria-pressed="${state.flowEvidence === "revision"}" aria-controls="flow-selection">
+            <span class="flow-port flow-port-in" data-flow-port="in" aria-hidden="true"></span>
+            <span class="flow-core-top"><span class="flow-node-icon">${icon("code")}</span><span class="status-badge status-${live ? statusClass(run.status) : (detail.enabled ? "active" : "paused")}">${live ? escapeHTML(capitalize(run.status)) : (detail.enabled ? "Active" : "Paused")}</span></span>
+            <strong>${historical ? "Deployed code" : `${escapeHTML(detail.manifest?.runtime?.language || "Executable")} automation`}</strong>
+            <small class="mono">${escapeHTML(shortID(live ? run.revisionId : detail.activeRevisionId, 22))}</small>
+            <span class="flow-core-footer">${historical ? "Historical manifest unavailable" : escapeHTML(executionProtection(detail.manifest?.execution || {}))}</span>
+            <span class="flow-port flow-port-out" data-flow-port="out" aria-hidden="true"></span>
+          </button>
           </div>
         </section>
+        <div class="flow-link-lane" aria-hidden="true"></div>
+        <section class="flow-stage flow-evidence" aria-labelledby="flow-evidence-title">
+          <div class="flow-stage-title"><h4 id="flow-evidence-title">Run evidence</h4><span>${live ? "Selected run" : "Captured at runtime"}</span></div>
+          <div class="flow-node-stack">
+            ${renderFlowCard({key: "record", title: "Run record", subtitle: live ? `${capitalize(run.status)} · attempt ${run.attempt}/${run.maxAttempts}` : "Status and attempts", symbol: "runs", kind: "evidence", observed: live, port: "in"})}
+            ${renderFlowCard({key: "logs", title: "Execution logs", subtitle: live ? (!evidenceReady ? (evidenceError ? "Evidence unavailable" : "Loading evidence…") : (run?.logs ? "Output captured" : "No output recorded")) : "stdout and stderr", symbol: "code", kind: "evidence", observed: live && evidenceReady && Boolean(run?.logs), port: "in"})}
+            ${renderFlowCard({key: "output", title: "Structured result", subtitle: live ? (!evidenceReady ? (evidenceError ? "Evidence unavailable" : "Loading evidence…") : (run?.result != null ? "JSON captured" : "No result recorded")) : "JSON when emitted", symbol: "package", kind: "evidence", observed: live && evidenceReady && run?.result != null, port: "in"})}
+          </div>
+        </section>
+        <div class="flow-map-note"><span class="flow-key-line" aria-hidden="true"></span><span>${live ? "Solid paths have recorded evidence. Dashed paths show the definition only." : "Select a node to inspect its definition. Connections describe the execution boundary."}</span></div>
       </div>
-      <aside class="flow-inspector" aria-live="polite"><div><span class="flow-inspector-label">Selected evidence</span><h4>${escapeHTML(evidence.title)}</h4><p>${escapeHTML(evidence.description)}</p></div><dl>${evidence.facts.map(([label, value]) => `<div><dt>${escapeHTML(label)}</dt><dd class="${label.includes("ID") || label === "Revision" ? "mono" : ""}">${escapeHTML(value)}</dd></div>`).join("")}</dl></aside>
+      <aside class="flow-inspector" id="flow-selection" aria-labelledby="flow-selection-title" aria-live="polite">
+        <div class="flow-inspector-heading"><span class="flow-node-icon">${icon(flowSelectionIcon(sourceModel))}</span><div><h4 id="flow-selection-title">${escapeHTML(evidence.title)}</h4><span class="flow-selection-kind">${escapeHTML(flowSelectionKind(sourceModel))}</span></div></div>
+        <p>${escapeHTML(evidence.description)}</p>
+        <dl>${evidence.facts.map(([label, value]) => `<div><dt>${escapeHTML(label)}</dt><dd class="${label.includes("ID") || label === "Revision" || label.includes("hash") ? "mono" : ""}"><span>${escapeHTML(value)}</span>${label.includes("ID") || label === "Revision" || label.includes("hash") ? copyValueButton(value, label.toLowerCase()) : ""}</dd></div>`).join("")}</dl>
+        ${live && run && ["record", "logs", "output"].includes(state.flowEvidence) ? `<div class="flow-inspector-actions"><button type="button" class="button button-quiet" data-flow-focus="inspect-selected" data-run="${escapeHTML(run.id)}" data-run-initial-tab="${state.flowEvidence === "logs" ? "logs" : state.flowEvidence === "output" ? "output" : "summary"}">${icon(state.flowEvidence === "logs" ? "code" : "runs")}${state.flowEvidence === "logs" ? (evidenceReady && run.logs ? "Open captured logs" : "Inspect logs") : state.flowEvidence === "output" ? (evidenceReady && run.result != null ? "Open structured result" : "Inspect result") : "Inspect run"}</button></div>` : ""}
+      </aside>
+      </div>
+      ${live && run ? `<div class="flow-run-summary${run.status === "failed" ? " is-failed" : ""}"><span class="status-badge status-${statusClass(run.status)}">${escapeHTML(capitalize(run.status))}</span><span>${run.status === "failed" ? escapeHTML(run.error || "The run failed. Open diagnosis for recorded details.") : `Attempt ${escapeHTML(run.attempt)}/${escapeHTML(run.maxAttempts)} · ${escapeHTML(runDuration(run))}`}</span><button class="section-link" type="button" data-run="${escapeHTML(run.id)}">Inspect run</button></div>` : ""}
       ${live && run && !evidenceReady ? renderUnavailableLedger(run, evidenceError ? "unavailable" : "loading") : renderFlowLedger(detail, runRevision, triggers, live ? runDetail : null)}
       ${live && run && evidenceReady && !state.detailApprovalsError ? renderActorJourney(runDetail, state.detailApprovals, "automation-flow-journey") : ""}
       `}
     </section>`;
+  }
+
+  function flowSourceSummary(source) {
+    if (source.recorded) return `${capitalize(source.type)} · recorded event`;
+    if (source.type === "schedule") return `Schedule · ${source.trigger?.config?.cron || "Configured schedule"}`;
+    if (source.type === "webhook") return source.trigger?.config?.provider ? `${capitalize(source.trigger.config.provider)} webhook` : "Webhook event";
+    return `${capitalize(source.type)} event`;
+  }
+
+  function renderFlowCard({key, title, subtitle, symbol, kind, sourceType = "", observed = false, annotation = "", port}) {
+    return `<button class="flow-node flow-${kind}${observed ? " is-observed" : ""}" type="button" data-flow-evidence="${escapeHTML(key)}" ${sourceType ? `data-source-type="${escapeHTML(sourceType)}"` : ""} aria-pressed="${state.flowEvidence === key}" aria-controls="flow-selection"><span class="flow-port flow-port-${port}" data-flow-port="${port}" aria-hidden="true"></span><span class="flow-node-icon">${icon(symbol)}</span><span class="flow-node-copy"><strong>${escapeHTML(title)}</strong><small>${escapeHTML(subtitle)}</small>${annotation ? `<span class="flow-node-annotation${observed ? " observed-mark" : ""}">${escapeHTML(annotation)}</span>` : ""}</span></button>`;
+  }
+
+  function flowSelectionIcon(sources) {
+    const source = sources.find((item) => item.key === state.flowEvidence);
+    return source ? (icons[source.type] || "code") : ({revision: "code", record: "runs", logs: "code", output: "package"}[state.flowEvidence] || "code");
+  }
+
+  function flowSelectionKind(sources) {
+    const source = sources.find((item) => item.key === state.flowEvidence);
+    return source ? `${capitalize(source.type)} source` : ({revision: state.flowLayer === "live" ? "Pinned to selected run" : "Active deployment", record: "Execution record", logs: "Captured output", output: "JSON result"}[state.flowEvidence] || "Immutable revision");
+  }
+
+  // Paths are measured from the actual ports after layout. Long labels, the
+  // inspector, zoom, and mobile reflow all change geometry without stale lines.
+  function disconnectFlowPorts() {
+    flowLayoutObserver?.disconnect();
+    flowLayoutObserver = null;
+    flowSourceScrollCleanup?.();
+    flowSourceScrollCleanup = null;
+    cancelAnimationFrame(flowLayoutFrame);
+  }
+
+  function connectFlowPorts() {
+    const map = workspaceContent.querySelector(".flow-map");
+    if (!map) return;
+    const draw = () => {
+      if (!map.isConnected) return;
+      const wires = map.querySelector(".flow-wires");
+      const core = map.querySelector(".flow-core");
+      if (!wires || !core) return;
+      const bounds = wires.getBoundingClientRect();
+      if (!bounds.width || !bounds.height) return;
+      const scaleX = map.clientWidth / bounds.width;
+      const scaleY = map.clientHeight / bounds.height;
+      const point = (node, side) => {
+        const port = node.querySelector(`[data-flow-port="${side}"]`).getBoundingClientRect();
+        return {x: ((port.left + port.right) / 2 - bounds.left) * scaleX, y: ((port.top + port.bottom) / 2 - bounds.top) * scaleY};
+      };
+      const vertical = getComputedStyle(map).gridTemplateColumns.trim().split(/\s+/).length === 1;
+      const edges = [];
+      const sourceList = map.querySelector(".flow-source-list");
+      const sourceBounds = sourceList.getBoundingClientRect();
+      map.querySelectorAll(".flow-source").forEach((node) => {
+        const port = node.querySelector('[data-flow-port="out"]').getBoundingClientRect();
+        const center = (port.top + port.bottom) / 2;
+        if (center >= sourceBounds.top && center <= sourceBounds.bottom) edges.push({from: node, to: core, kind: "source"});
+      });
+      map.querySelectorAll(".flow-evidence .flow-node").forEach((node) => edges.push({from: core, to: node, kind: "evidence"}));
+      wires.setAttribute("viewBox", `0 0 ${map.clientWidth} ${map.clientHeight}`);
+      wires.replaceChildren();
+      edges.forEach(({from, to, kind}) => {
+        const start = point(from, "out");
+        const end = point(to, "in");
+        let points;
+        if (!vertical) {
+          const middle = (start.x + end.x) / 2;
+          points = [start, {x: middle, y: start.y}, {x: middle, y: end.y}, end];
+        } else if (kind === "source") {
+          const rail = map.clientWidth - 9;
+          points = [start, {x: rail, y: start.y}, {x: rail, y: end.y - 16}, {x: end.x, y: end.y - 16}, end];
+        } else {
+          points = [start, {x: start.x, y: start.y + 16}, {x: 9, y: start.y + 16}, {x: 9, y: end.y}, end];
+        }
+        const key = kind === "source" ? from.dataset.flowEvidence : to.dataset.flowEvidence;
+        const observed = (kind === "source" ? from : to).classList.contains("is-observed");
+        const selected = state.flowEvidence === key || state.flowEvidence === "revision";
+        const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+        path.setAttribute("d", roundedFlowPath(points));
+        path.setAttribute("class", `flow-edge${observed ? " is-observed" : ""}${selected ? " is-selected" : ""}${map.dataset.flowLive === "true" && !observed ? " is-definition" : ""}`);
+        path.dataset.from = from.dataset.flowEvidence;
+        path.dataset.to = to.dataset.flowEvidence;
+        wires.append(path);
+      });
+    };
+    const schedule = () => { cancelAnimationFrame(flowLayoutFrame); flowLayoutFrame = requestAnimationFrame(draw); };
+    flowLayoutObserver = new ResizeObserver(schedule);
+    flowLayoutObserver.observe(map);
+    map.querySelectorAll(".flow-node").forEach((node) => flowLayoutObserver.observe(node));
+    const sourceList = map.querySelector(".flow-source-list");
+    sourceList.addEventListener("scroll", draw, {passive: true});
+    flowSourceScrollCleanup = () => sourceList.removeEventListener("scroll", draw);
+    draw();
+  }
+
+  function roundedFlowPath(points) {
+    const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+    const towards = (a, b, amount) => {
+      const length = distance(a, b);
+      return length ? {x: a.x + (b.x - a.x) * amount / length, y: a.y + (b.y - a.y) * amount / length} : a;
+    };
+    const position = (point) => `${point.x.toFixed(2)} ${point.y.toFixed(2)}`;
+    let path = `M ${position(points[0])}`;
+    for (let index = 1; index < points.length - 1; index++) {
+      const corner = points[index];
+      const radius = Math.min(10, distance(corner, points[index - 1]) / 2, distance(corner, points[index + 1]) / 2);
+      path += ` L ${position(towards(corner, points[index - 1], radius))} Q ${position(corner)} ${position(towards(corner, points[index + 1], radius))}`;
+    }
+    return `${path} L ${position(points[points.length - 1])}`;
   }
 
   function flowSources(triggers, observedTrigger, metadata, historical) {
@@ -816,12 +1031,12 @@
     if (key === "recorded-source" || key.startsWith("trigger:")) {
       const source = sources.find((item) => item.key === key);
       if (source?.recorded) return {title: source.id, description: source.systemSource ? "Recorded by Werkt’s management or continuation machinery, not declared as a manifest trigger." : "Recorded on the selected historical run. Its original trigger configuration is not retained in this view.", facts: [["Type", source.type], ["Configuration", "Unavailable for this run"], ["Evidence", "Recorded event source"]]};
-      if (source) return {title: source.id, description: source.observed ? "Declared by the active manifest and recorded as this run’s source." : "Declared in the active manifest. No claim is made that the selected historical run used this configuration.", facts: [["Type", source.type], ["Configuration", triggerConfiguration(source.trigger)], ["State", detail.enabled && source.trigger.enabled ? "Enabled" : "Paused"]]};
+      if (source) return {title: source.id, description: source.observed ? "This trigger is configured in the active manifest and recorded as the selected run’s source." : (run ? "Configured in the active manifest. The recorded event identifies its source separately." : "This trigger is configured to start runs of the active revision."), facts: [["Type", source.type], ["Configuration", triggerConfiguration(source.trigger)], ["State", detail.enabled && source.trigger.enabled ? "Enabled" : "Paused"]]};
     }
     if (key === "record") return {title: "Run record", description: run ? "The durable execution record selected for this overlay." : "Werkt creates a durable run record for each accepted event.", facts: [["Run ID", run?.id || "Created at runtime"], ["Status", run ? capitalize(run.status) : "Recorded at runtime"], ["Attempt", run ? `${run.attempt}/${run.maxAttempts}` : "Bounded by the manifest"]]};
-    if (key === "logs") return {title: "Execution logs", description: !evidenceReady && run ? "Run detail is still loading or unavailable; absence is not inferred." : (run?.logs ? "The selected run produced captured stdout or stderr." : "Logs stay attached to the exact run and revision that produced them."), facts: [["Availability", !evidenceReady && run ? "Loading or unavailable" : (run?.logs ? "Recorded" : "None recorded")], ["Run ID", run?.id || "Created at runtime"]]};
-    if (key === "output") return {title: "Structured result", description: !evidenceReady && run ? "Run detail is still loading or unavailable; absence is not inferred." : (run?.result != null ? "The selected run returned a structured result." : "Code may return a JSON result; Werkt stores it on the exact run."), facts: [["Availability", !evidenceReady && run ? "Loading or unavailable" : (run?.result != null ? "Recorded" : "None recorded")], ["Run ID", run?.id || "Created at runtime"]]};
-    return {title: "Immutable code revision", description: run ? "The run summary pins this revision identity; detail evidence augments it without changing the active topology." : "The deployed package remains the source of execution behavior; the map does not replace or rewrite it.", facts: [["Revision", run?.revisionId || detail.activeRevisionId], ["Content hash", revision?.contentHash || "Unavailable for this revision"], ["Runtime", historical ? "Historical manifest unavailable" : (detail.manifest?.runtime?.image || "Local process")]]};
+    if (key === "logs") return {title: "Execution logs", description: !evidenceReady && run ? "Run detail is still loading or unavailable; absence is not inferred." : (run?.logs ? "The selected run produced captured stdout or stderr." : "Logs stay attached to the exact run and revision that produced them."), facts: [["Availability", !run ? "Captured at runtime" : !evidenceReady ? "Loading or unavailable" : (run.logs ? "Recorded" : "None recorded")], ["Run ID", run?.id || "Created at runtime"]]};
+    if (key === "output") return {title: "Structured result", description: !evidenceReady && run ? "Run detail is still loading or unavailable; absence is not inferred." : (run?.result != null ? "The selected run returned a structured result." : "Code may return a JSON result; Werkt stores it on the exact run."), facts: [["Availability", !run ? "Captured at runtime" : !evidenceReady ? "Loading or unavailable" : (run.result != null ? "Recorded" : "None recorded")], ["Run ID", run?.id || "Created at runtime"]]};
+    return {title: "Code revision", description: run ? "This run is pinned to the revision below. Its execution state and captured evidence remain attached to that run." : "Accepted events run this immutable package. Select an event source to inspect its configuration.", facts: [["Revision", run?.revisionId || detail.activeRevisionId], ["Content hash", revision?.contentHash || "Unavailable for this revision"], ["Runtime", historical ? "Historical manifest unavailable" : (detail.manifest?.runtime?.image || "Local process")]]};
   }
 
   function approvalForRun(run, approvals) {
@@ -974,8 +1189,8 @@
   function triggerConfiguration(trigger) {
     const config = trigger.config || {};
     if (trigger.type === "schedule") return `${config.cron || "No cron"} · ${config.timezone || "UTC"}`;
-    if (trigger.type === "webhook" && config.provider === "zoom") return "Zoom · native signature";
-    if (trigger.type === "webhook" && config.provider === "github") return "GitHub · native signature";
+    if (trigger.type === "webhook" && config.provider === "zoom") return "Zoom · verified by Werkt";
+    if (trigger.type === "webhook" && config.provider === "github") return "GitHub · verified by Werkt";
     if (trigger.type === "webhook") return `HMAC · ${config.signatureHeader || "X-Werkt-Signature"}`;
     if (trigger.type === "email") return "Bearer-authenticated RFC 5322";
     if (trigger.type === "ntfy") return `${config.server || "ntfy"}/${config.topic || "topic"}`;
@@ -984,16 +1199,36 @@
 
   function renderRunsTable(runs, compact = false) {
     if (!runs.length) return `<div class="empty-state"><div class="empty-state-inner"><h2>No runs yet</h2><p>${compact ? "Trigger this automation" : "Trigger an automation"} or queue a manual diagnostic run to see execution history.</p></div></div>`;
-    return `<table class="data-table runs-table"><thead><tr><th class="status-column">Status</th>${compact ? "" : "<th>Automation</th>"}<th>Started</th><th class="hide-tablet">Attempt</th><th class="wide">Run ID</th><th class="hide-tablet">Duration</th><th class="run-actions-column"><span class="sr-only">Run actions</span></th></tr></thead><tbody>${runs.map((run) => `<tr><td data-label="Status"><span class="status-badge status-${statusClass(run.status)}">${escapeHTML(capitalize(run.status))}</span></td>${compact ? "" : `<td data-label="Automation"><button class="table-button" type="button" data-automation="${escapeHTML(run.automationId)}">${escapeHTML(run.automationId)}</button></td>`}<td data-label="Started" class="tabular">${relativeTimeElement(run.startedAt || run.createdAt)}</td><td data-label="Attempt" class="hide-tablet">${escapeHTML(`${run.attempt}/${run.maxAttempts}`)}</td><td data-label="Run"><button class="table-button" type="button" data-run="${escapeHTML(run.id)}" aria-label="Inspect run ${escapeHTML(run.id)}"><span class="mono">${escapeHTML(shortID(run.id, compact ? 18 : 26))}</span></button></td><td data-label="Duration" class="hide-tablet tabular">${escapeHTML(runDuration(run))}</td><td data-label="Actions" class="run-actions-column"><button class="button button-quiet button-compact" type="button" data-run-logs="${escapeHTML(run.id)}" aria-label="View logs for run ${escapeHTML(run.id)}">View logs</button></td></tr>`).join("")}</tbody></table>`;
+    return `<table class="data-table runs-table"><thead><tr><th class="status-column">Status</th>${compact ? "" : "<th>Automation</th>"}<th>Started</th><th class="hide-tablet">Attempt</th><th class="hide-tablet">Duration</th><th class="run-actions-column"><span class="sr-only">Run actions</span></th></tr></thead><tbody>${runs.map((run) => `<tr><td data-label="Status"><span class="status-badge status-${statusClass(run.status)}">${escapeHTML(capitalize(run.status))}</span></td>${compact ? "" : `<td data-label="Automation"><button class="table-button" type="button" data-automation="${escapeHTML(run.automationId)}">${escapeHTML(run.automationId)}</button></td>`}<td data-label="Started" class="tabular">${relativeTimeElement(run.startedAt || run.createdAt)}</td><td data-label="Attempt" class="hide-tablet">${escapeHTML(`${run.attempt}/${run.maxAttempts}`)}</td><td data-label="Duration" class="hide-tablet tabular">${escapeHTML(runDuration(run))}</td><td data-label="Actions" class="run-actions-column"><div class="row-actions"><button class="button button-quiet button-compact" type="button" data-run="${escapeHTML(run.id)}" aria-label="Inspect ${escapeHTML(run.automationId)} run from ${escapeHTML(formatDate(run.startedAt || run.createdAt))}">Inspect</button><button class="button button-quiet button-compact" type="button" data-run-logs="${escapeHTML(run.id)}" aria-label="View logs for ${escapeHTML(run.automationId)} run from ${escapeHTML(formatDate(run.startedAt || run.createdAt))}">Logs</button></div></td></tr>`).join("")}</tbody></table>`;
   }
 
   function renderRevisions(revisions) {
     if (!revisions.length) return `<div class="empty-state"><div class="empty-state-inner"><h2>No revisions available</h2><p>Deploy the automation package to create its first immutable revision.</p></div></div>`;
-    return `<div class="revision-list">${revisions.slice(0, 8).map((revision) => `<div class="revision-row"><strong class="mono">${escapeHTML(shortID(revision.id, 18))}${revision.active ? " · active" : ""}</strong><span class="mono" title="Source content SHA-256 · ${escapeHTML(revision.contentHash)}">${escapeHTML(shortID(revision.contentHash, 16))}</span><span class="mono" title="${escapeHTML(revision.provenance?.artifactDigest || "Unattested artifact")}">${revision.provenance ? `Attested · ${escapeHTML(shortID(revision.provenance.artifactDigest, 17))}` : "Unattested"}</span><span class="tabular">${escapeHTML(formatDate(revision.createdAt))}</span><span class="revision-action">${revision.active ? '<span class="muted-value">Current</span>' : `<button class="button button-quiet button-compact" type="button" data-rollback-revision="${escapeHTML(revision.id)}" ${state.mutating ? "disabled" : ""}>${icon("rollback")}Roll back</button>`}</span></div>`).join("")}</div>`;
+    let previous = 0;
+    return `<table class="data-table revision-table"><thead><tr><th class="version-column">Version</th><th>Deployed</th><th>By</th><th>Verification</th><th class="revision-action-column"><span class="sr-only">Version action</span></th></tr></thead><tbody>${revisions.slice(0, 5).map((revision) => {
+      if (!revision.active) previous += 1;
+      const version = revision.active ? "Current" : previous === 1 ? "Previous" : `${previous} versions back`;
+      const deployment = state.deployments.find((item) => item.revisionId === revision.id);
+      const verification = revision.provenance ? "Verified" : "Not verified";
+      return `<tr${revision.active ? ' class="revision-current"' : ""}><td data-label="Version"><strong>${escapeHTML(version)}</strong><details class="technical-disclosure revision-technical"><summary>Technical details</summary><dl class="technical-grid">${technicalFact("Revision", revision.id)}${technicalFact("Content SHA-256", revision.contentHash)}${technicalFact("Artifact SHA-256", revision.provenance?.artifactDigest)}</dl></details></td><td data-label="Deployed" class="tabular">${relativeTimeElement(revision.createdAt)}</td><td data-label="By" title="${escapeHTML(deployment?.actor || "")}">${deployment ? escapeHTML(actorLabel(deployment.actor)) : '<span class="muted-value">Not recorded</span>'}</td><td data-label="Verification"><span class="verification-state ${revision.provenance ? "is-verified" : ""}">${escapeHTML(verification)}</span></td><td data-label="Action" class="revision-action-column">${revision.active ? '<span class="current-version-label">In use</span>' : `<button class="button button-quiet button-compact" type="button" data-rollback-revision="${escapeHTML(revision.id)}" ${state.mutating ? "disabled" : ""}>${icon("rollback")}Restore</button>`}</td></tr>`;
+    }).join("")}</tbody></table>`;
   }
 
   function revisionCountLabel(count) {
-    return `${count} most recent immutable ${count === 1 ? "revision" : "revisions"}`;
+    return `${count} recent deployed ${count === 1 ? "version" : "versions"}`;
+  }
+
+  function revisionDisplayName(revisionID) {
+    let previous = 0;
+    for (const revision of state.detail?.revisions || []) {
+      if (revision.active) {
+        if (revision.id === revisionID) return "current version";
+        continue;
+      }
+      previous += 1;
+      if (revision.id === revisionID) return previous === 1 ? "previous version" : `version from ${formatDate(revision.createdAt)}`;
+    }
+    return "selected version";
   }
 
   function renderGlobalApprovals() {
@@ -1001,12 +1236,12 @@
       ? [...state.approvals].sort((left, right) => Number(right.status === "pending") - Number(left.status === "pending"))
       : state.approvals.filter((approval) => approval.status === state.approvalStatusFilter);
     const pending = state.approvals.filter((approval) => approval.status === "pending").length;
-    workspaceContent.innerHTML = `<section class="global-view approvals-view"><header class="global-view-header"><div><h1>Approvals</h1><p>${pending ? `${pending} ${pending === 1 ? "decision needs" : "decisions need"} an operator.` : "No decisions are waiting."} Every response resumes the immutable revision that requested it.</p></div><div class="global-toolbar"><label class="sr-only" for="approval-status-filter">Filter approvals by status</label><select class="select-control" id="approval-status-filter"><option value="all">All statuses</option>${["pending", "approved", "rejected", "expired"].map((status) => `<option value="${status}"${state.approvalStatusFilter === status ? " selected" : ""}>${capitalize(status)}</option>`).join("")}</select></div></header>${feedNotice("approvals")}${state.feedLoading.approvals && !approvals.length ? "" : renderApprovalsTable(approvals)}${feedFooter("approvals")}</section>`;
+    workspaceContent.innerHTML = `<section class="global-view approvals-view"><header class="global-view-header"><div><h1>Approvals</h1><p>${pending ? `${pending} ${pending === 1 ? "decision needs" : "decisions need"} you.` : "No decisions are waiting."} Werkt safely resumes the same deployed version after your response.</p></div><div class="global-toolbar"><label class="sr-only" for="approval-status-filter">Filter approvals by status</label><select class="select-control" id="approval-status-filter"><option value="all">All statuses</option>${["pending", "approved", "rejected", "expired"].map((status) => `<option value="${status}"${state.approvalStatusFilter === status ? " selected" : ""}>${capitalize(status)}</option>`).join("")}</select></div></header>${feedNotice("approvals")}${state.feedLoading.approvals && !approvals.length ? "" : renderApprovalsTable(approvals)}${feedFooter("approvals")}</section>`;
   }
 
   function renderApprovalsTable(approvals) {
     if (!approvals.length) return `<div class="empty-state"><div class="empty-state-inner"><span class="empty-symbol">${icon("approval")}</span><h2>No approvals found</h2><p>${state.approvalStatusFilter === "pending" ? "New requests will appear here with their expiry, fields, and exact execution target." : "Choose another status to inspect past operator decisions."}</p></div></div>`;
-    return `<table class="data-table approvals-table"><thead><tr><th class="status-column">Status</th><th class="approval-title-column">Decision</th><th>Automation</th><th>Requested</th><th>Expires</th><th class="wide">Revision</th><th class="approval-action-column"><span class="sr-only">Action</span></th></tr></thead><tbody>${approvals.map((approval) => `<tr${approval.status === "pending" ? ' class="approval-pending"' : ""}><td data-label="Status"><span class="status-badge status-${escapeHTML(approval.status)}">${escapeHTML(capitalize(approval.status))}</span></td><td data-label="Decision"><strong>${escapeHTML(approval.title)}</strong></td><td data-label="Automation"><button class="table-button" type="button" data-automation="${escapeHTML(approval.automationId)}">${escapeHTML(approval.automationId)}</button></td><td data-label="Requested" class="tabular">${relativeTimeElement(approval.createdAt)}</td><td data-label="Expires" class="tabular" title="${escapeHTML(formatDate(approval.expiresAt))}">${relativeTimeElement(approval.expiresAt)}</td><td data-label="Revision" class="mono" title="${escapeHTML(approval.revisionId)}">${escapeHTML(shortID(approval.revisionId, 20))}</td><td data-label="Action" class="approval-action-column">${approval.status === "pending" ? `<button class="button button-primary button-compact" type="button" data-approval="${escapeHTML(approval.id)}">Review</button>` : approval.actionRunId ? `<button class="button button-quiet button-compact" type="button" data-run="${escapeHTML(approval.actionRunId)}">View run</button>` : '<span class="muted-value">Closed</span>'}</td></tr>`).join("")}</tbody></table>`;
+    return `<table class="data-table approvals-table"><thead><tr><th class="status-column">Status</th><th class="approval-title-column">Decision</th><th>Automation</th><th>Requested</th><th>Expires</th><th class="approval-action-column"><span class="sr-only">Action</span></th></tr></thead><tbody>${approvals.map((approval) => `<tr${approval.status === "pending" ? ' class="approval-pending"' : ""}><td data-label="Status"><span class="status-badge status-${escapeHTML(approval.status)}">${escapeHTML(capitalize(approval.status))}</span></td><td data-label="Decision"><strong>${escapeHTML(approval.title)}</strong></td><td data-label="Automation"><button class="table-button" type="button" data-automation="${escapeHTML(approval.automationId)}">${escapeHTML(approval.automationId)}</button></td><td data-label="Requested" class="tabular">${relativeTimeElement(approval.createdAt)}</td><td data-label="Expires" class="tabular" title="${escapeHTML(formatDate(approval.expiresAt))}">${relativeTimeElement(approval.expiresAt)}</td><td data-label="Action" class="approval-action-column">${approval.status === "pending" ? `<button class="button button-primary button-compact" type="button" data-approval="${escapeHTML(approval.id)}">Review</button>` : approval.actionRunId ? `<button class="button button-quiet button-compact" type="button" data-run="${escapeHTML(approval.actionRunId)}">View run</button>` : '<span class="muted-value">Closed</span>'}</td></tr>`).join("")}</tbody></table>`;
   }
 
   function renderGlobalRuns() {
@@ -1028,7 +1263,7 @@
 
   function renderDeploymentsTable(deployments) {
     if (!deployments.length) return `<div class="empty-state"><div class="empty-state-inner"><span class="empty-symbol">${icon("package")}</span><h2>No deployments found</h2><p>Upload an automation package with the CLI or adjust the status filter.</p><code class="empty-command">werkt deploy ./path/to/automation</code></div></div>`;
-    return `<table class="data-table"><thead><tr><th class="status-column">Status</th><th>Automation</th><th>Received</th><th class="hide-tablet">Actor</th><th class="wide">Deployment ID</th><th class="hide-tablet">Duration</th><th class="action-column"><span class="sr-only">Open</span></th></tr></thead><tbody>${deployments.map((deployment) => `<tr><td data-label="Status"><span class="status-badge status-${statusClass(deployment.status)}">${escapeHTML(capitalize(deployment.status))}</span></td><td data-label="Automation">${deployment.automationId ? `<button class="table-button" type="button" data-automation="${escapeHTML(deployment.automationId)}">${escapeHTML(deployment.automationId)}</button>` : '<span class="muted-value">Awaiting manifest</span>'}</td><td data-label="Received" class="tabular">${relativeTimeElement(deployment.createdAt)}</td><td data-label="Actor" class="hide-tablet">${escapeHTML(deployment.actor)}</td><td data-label="Deployment"><button class="table-button" type="button" data-deployment="${escapeHTML(deployment.id)}"><span class="mono">${escapeHTML(shortID(deployment.id, 26))}</span></button></td><td data-label="Duration" class="hide-tablet tabular">${escapeHTML(deploymentDuration(deployment))}</td><td class="action-column"><button class="icon-button" type="button" data-deployment="${escapeHTML(deployment.id)}" aria-label="Inspect deployment ${escapeHTML(deployment.id)}">${icon("chevron")}</button></td></tr>`).join("")}</tbody></table>`;
+    return `<table class="data-table"><thead><tr><th class="status-column">Status</th><th>Automation</th><th>Received</th><th class="hide-tablet">By</th><th class="hide-tablet">Duration</th><th class="action-column"><span class="sr-only">Open</span></th></tr></thead><tbody>${deployments.map((deployment) => `<tr><td data-label="Status"><span class="status-badge status-${statusClass(deployment.status)}">${escapeHTML(capitalize(deployment.status))}</span></td><td data-label="Automation">${deployment.automationId ? `<button class="table-button" type="button" data-automation="${escapeHTML(deployment.automationId)}">${escapeHTML(deployment.automationId)}</button>` : '<span class="muted-value">Awaiting manifest</span>'}</td><td data-label="Received" class="tabular">${relativeTimeElement(deployment.createdAt)}</td><td data-label="By" class="hide-tablet" title="${escapeHTML(deployment.actor)}">${escapeHTML(actorLabel(deployment.actor))}</td><td data-label="Duration" class="hide-tablet tabular">${escapeHTML(deploymentDuration(deployment))}</td><td class="action-column"><button class="icon-button" type="button" data-deployment="${escapeHTML(deployment.id)}" aria-label="Inspect ${escapeHTML(deployment.automationId || "deployment")}">${icon("chevron")}</button></td></tr>`).join("")}</tbody></table>`;
   }
 
   function renderGlobalAudit() {
@@ -1037,7 +1272,7 @@
 
   function renderAuditTable(events) {
     if (!events.length) return `<div class="empty-state"><div class="empty-state-inner"><h2>No audit activity yet</h2><p>Deployments and management mutations will appear here with actor attribution.</p></div></div>`;
-    return `<table class="data-table"><thead><tr><th class="wide">Action</th><th>Automation</th><th>Actor</th><th>When</th><th class="action-column"><span class="sr-only">Open</span></th></tr></thead><tbody>${events.map((event) => `<tr><td data-label="Action"><button class="table-button" type="button" data-audit="${escapeHTML(event.id)}">${escapeHTML(humanizeAction(event.action))}</button></td><td data-label="Automation"><button class="table-button" type="button" data-automation="${escapeHTML(event.automationId)}"><span class="mono">${escapeHTML(event.automationId)}</span></button></td><td data-label="Actor">${escapeHTML(event.actor)}</td><td data-label="When" class="tabular">${relativeTimeElement(event.createdAt)}</td><td class="action-column"><button class="icon-button" type="button" data-audit="${escapeHTML(event.id)}" aria-label="Inspect audit event ${escapeHTML(event.id)}">${icon("chevron")}</button></td></tr>`).join("")}</tbody></table>`;
+    return `<table class="data-table"><thead><tr><th class="wide">Action</th><th>Automation</th><th>By</th><th>When</th><th class="action-column"><span class="sr-only">Open</span></th></tr></thead><tbody>${events.map((event) => `<tr><td data-label="Action"><button class="table-button" type="button" data-audit="${escapeHTML(event.id)}">${escapeHTML(humanizeAction(event.action))}</button></td><td data-label="Automation"><button class="table-button" type="button" data-automation="${escapeHTML(event.automationId)}">${escapeHTML(event.automationId)}</button></td><td data-label="By" title="${escapeHTML(event.actor)}">${escapeHTML(actorLabel(event.actor))}</td><td data-label="When" class="tabular">${relativeTimeElement(event.createdAt)}</td><td class="action-column"><button class="icon-button" type="button" data-audit="${escapeHTML(event.id)}" aria-label="Inspect ${escapeHTML(humanizeAction(event.action))}">${icon("chevron")}</button></td></tr>`).join("")}</tbody></table>`;
   }
 
   function feedFooter(kind) {
@@ -1121,7 +1356,7 @@
     state.diagnosisReturnFocus = document.activeElement;
     diagnosisPane.hidden = false;
     shell.classList.add("has-diagnosis");
-    diagnosisContent.innerHTML = `<div class="diagnosis-header"><div class="diagnosis-header-top"><h2 id="diagnosis-title">Audit event</h2><button class="icon-button" type="button" data-close-diagnosis aria-label="Close audit event">${icon("close")}</button></div><div class="diagnosis-run"><span class="status-badge status-active">Recorded</span><code title="${escapeHTML(audit.id)}">${escapeHTML(audit.id)}</code></div><p class="diagnosis-meta"><span>${escapeHTML(humanizeAction(audit.action))}</span><span>${escapeHTML(formatDate(audit.createdAt))}</span></p></div><div class="diagnosis-body"><dl class="diagnosis-facts"><dt>Action</dt><dd class="mono">${escapeHTML(audit.action)}</dd><dt>Automation</dt><dd class="mono">${escapeHTML(audit.automationId || "—")}</dd><dt>Actor</dt><dd class="mono">${escapeHTML(audit.actor)}</dd><dt>Recorded</dt><dd class="tabular">${escapeHTML(formatDate(audit.createdAt))}</dd></dl><h3>Recorded context</h3><pre class="code-block">${escapeHTML(prettyJSON(audit.details) || "No additional context was recorded.")}</pre></div>`;
+    diagnosisContent.innerHTML = `<div class="diagnosis-header"><div class="diagnosis-header-top"><h2 id="diagnosis-title">Audit event</h2><button class="icon-button" type="button" data-close-diagnosis aria-label="Close audit event">${icon("close")}</button></div><div class="diagnosis-run"><span class="status-badge status-active">Recorded</span><strong>${escapeHTML(humanizeAction(audit.action))}</strong></div><p class="diagnosis-meta"><span>${escapeHTML(audit.automationId || "Workspace")}</span><span>${escapeHTML(formatDate(audit.createdAt))}</span></p></div><div class="diagnosis-body"><dl class="diagnosis-facts"><dt>Action</dt><dd>${escapeHTML(humanizeAction(audit.action))}</dd><dt>Automation</dt><dd>${escapeHTML(audit.automationId || "Workspace")}</dd><dt>By</dt><dd title="${escapeHTML(audit.actor)}">${escapeHTML(actorLabel(audit.actor))}</dd><dt>Recorded</dt><dd class="tabular">${escapeHTML(formatDate(audit.createdAt))}</dd></dl><details class="technical-disclosure"><summary>Technical details</summary><dl class="technical-grid">${technicalFact("Audit event", audit.id)}${technicalFact("Action key", audit.action)}${technicalFact("Actor identity", audit.actor)}</dl></details><h3>Recorded context</h3><pre class="code-block">${escapeHTML(prettyJSON(audit.details) || "No additional context was recorded.")}</pre></div>`;
     syncDiagnosisModality();
     diagnosisContent.querySelector("[data-close-diagnosis]")?.focus();
   }
@@ -1171,14 +1406,14 @@
     if (!run) return;
     const tabs = ["summary", "journey", "logs", "output"];
     const activeTab = state.diagnosisTab;
-    diagnosisContent.innerHTML = `<div class="diagnosis-header"><div class="diagnosis-header-top"><h2 id="diagnosis-title">Run diagnosis</h2><button class="icon-button" type="button" data-close-diagnosis aria-label="Close run diagnosis">${icon("close")}</button></div><div class="diagnosis-run"><span class="status-badge status-${statusClass(run.status)}" data-run-status>${escapeHTML(capitalize(run.status))}</span><code title="${escapeHTML(run.id)}">${escapeHTML(run.id)}</code></div><p class="diagnosis-meta"><span>${escapeHTML(run.automationId)}</span><span data-run-duration>${escapeHTML(runDuration(run))}</span><span>attempt <span data-run-attempt>${escapeHTML(`${run.attempt}/${run.maxAttempts}`)}</span></span></p><div class="diagnosis-tabs" role="tablist" aria-label="Run detail">${tabs.map((tab) => `<button id="diagnosis-tab-${tab}" class="tab-button" type="button" role="tab" data-diagnosis-tab="${tab}" aria-controls="diagnosis-panel-${tab}" aria-selected="${activeTab === tab}" tabindex="${activeTab === tab ? "0" : "-1"}">${capitalize(tab)}</button>`).join("")}</div></div><div class="diagnosis-body">${renderRunFailure(run)}${tabs.map((tab) => `<div id="diagnosis-panel-${tab}" role="tabpanel" aria-labelledby="diagnosis-tab-${tab}" tabindex="0" ${activeTab === tab ? "" : "hidden"}>${activeTab === tab ? diagnosisTabContent(run) : ""}</div>`).join("")}</div>`;
+    diagnosisContent.innerHTML = `<div class="diagnosis-header"><div class="diagnosis-header-top"><h2 id="diagnosis-title">Run details</h2><button class="icon-button" type="button" data-close-diagnosis aria-label="Close run details">${icon("close")}</button></div><div class="diagnosis-run"><span class="status-badge status-${statusClass(run.status)}" data-run-status>${escapeHTML(capitalize(run.status))}</span><strong>${escapeHTML(run.automationId)}</strong></div><p class="diagnosis-meta"><span>${relativeTimeElement(run.startedAt || run.createdAt)}</span><span data-run-duration>${escapeHTML(runDuration(run))}</span><span>attempt <span data-run-attempt>${escapeHTML(`${run.attempt}/${run.maxAttempts}`)}</span></span></p><div class="diagnosis-tabs" role="tablist" aria-label="Run detail">${tabs.map((tab) => `<button id="diagnosis-tab-${tab}" class="tab-button" type="button" role="tab" data-diagnosis-tab="${tab}" aria-controls="diagnosis-panel-${tab}" aria-selected="${activeTab === tab}" tabindex="${activeTab === tab ? "0" : "-1"}">${capitalize(tab)}</button>`).join("")}</div></div><div class="diagnosis-body">${renderRunFailure(run)}${tabs.map((tab) => `<div id="diagnosis-panel-${tab}" role="tabpanel" aria-labelledby="diagnosis-tab-${tab}" tabindex="0" ${activeTab === tab ? "" : "hidden"}>${activeTab === tab ? diagnosisTabContent(run) : ""}</div>`).join("")}</div>`;
     if (focusPanel) diagnosisContent.querySelector("[data-close-diagnosis]").focus();
   }
 
   function renderDeploymentDiagnosis(focusPanel = false) {
     const deployment = state.selectedDeployment;
     if (!deployment) return;
-    diagnosisContent.innerHTML = `<div class="diagnosis-header"><div class="diagnosis-header-top"><h2 id="diagnosis-title">Deployment details</h2><button class="icon-button" type="button" data-close-diagnosis aria-label="Close deployment details">${icon("close")}</button></div><div class="diagnosis-run"><span class="status-badge status-${statusClass(deployment.status)}" data-deployment-status>${escapeHTML(capitalize(deployment.status))}</span><code title="${escapeHTML(deployment.id)}">${escapeHTML(deployment.id)}</code></div><p class="diagnosis-meta"><span>${escapeHTML(deployment.automationId || "Manifest not validated yet")}</span><span data-deployment-duration>${escapeHTML(deploymentDuration(deployment))}</span><span>${escapeHTML(deployment.actor)}</span></p><div data-deployment-actions>${deploymentActions(deployment)}</div></div><div class="diagnosis-body">${deploymentDiagnosisBody(deployment)}</div>`;
+    diagnosisContent.innerHTML = `<div class="diagnosis-header"><div class="diagnosis-header-top"><h2 id="diagnosis-title">Deployment details</h2><button class="icon-button" type="button" data-close-diagnosis aria-label="Close deployment details">${icon("close")}</button></div><div class="diagnosis-run"><span class="status-badge status-${statusClass(deployment.status)}" data-deployment-status>${escapeHTML(capitalize(deployment.status))}</span><strong>${escapeHTML(deployment.automationId || "Package validation")}</strong></div><p class="diagnosis-meta"><span data-deployment-duration>${escapeHTML(deploymentDuration(deployment))}</span><span title="${escapeHTML(deployment.actor)}">${escapeHTML(actorLabel(deployment.actor))}</span></p><div data-deployment-actions>${deploymentActions(deployment)}</div></div><div class="diagnosis-body">${deploymentDiagnosisBody(deployment)}</div>`;
     if (focusPanel) diagnosisContent.querySelector("[data-close-diagnosis]").focus();
   }
 
@@ -1211,7 +1446,7 @@
       ? `<section class="deployment-notice" aria-labelledby="deployment-cancellation-title"><h3 id="deployment-cancellation-title">Cancellation requested</h3><p>Werkt is stopping the active promotion command. Requested ${relativeTimeElement(deployment.cancelRequestedAt)}.</p></section>`
       : "";
     const provenance = deployment.provenance;
-    return `${failure}${cancellation}${renderDeploymentSteps(deployment.steps || [])}<dl class="diagnosis-facts"><dt>Automation</dt><dd>${escapeHTML(deployment.automationId || "Awaiting manifest")}</dd><dt>Revision</dt><dd class="mono">${escapeHTML(deployment.revisionId || "Not activated")}</dd>${deployment.retryOf ? `<dt>Retry of</dt><dd class="mono">${escapeHTML(deployment.retryOf)}</dd>` : ""}<dt>Package SHA-256</dt><dd class="mono">${escapeHTML(deployment.packageDigest)}</dd><dt>Content hash</dt><dd class="mono">${escapeHTML(deployment.contentHash || "Not built")}</dd><dt>Artifact SHA-256</dt><dd class="mono">${escapeHTML(provenance?.artifactDigest || "Not attested")}</dd><dt>Signing key</dt><dd class="mono">${escapeHTML(provenance?.signingKeyId || "Not attested")}</dd><dt>Runtime image</dt><dd class="mono">${escapeHTML(provenance?.runtimeImage || "Local process")}</dd>${provenance?.buildImage ? `<dt>Build image</dt><dd class="mono">${escapeHTML(provenance.buildImage)}</dd>` : ""}<dt>Received</dt><dd class="tabular">${escapeHTML(formatDate(deployment.createdAt))}</dd><dt>Started</dt><dd class="tabular">${escapeHTML(formatDate(deployment.startedAt))}</dd><dt>Finished</dt><dd class="tabular">${escapeHTML(formatDate(deployment.finishedAt))}</dd><dt>Updated</dt><dd class="tabular">${escapeHTML(formatDate(deployment.updatedAt))}</dd></dl>`;
+    return `${failure}${cancellation}${renderDeploymentSteps(deployment.steps || [])}<dl class="diagnosis-facts"><dt>Automation</dt><dd>${escapeHTML(deployment.automationId || "Awaiting manifest")}</dd><dt>Started by</dt><dd title="${escapeHTML(deployment.actor)}">${escapeHTML(actorLabel(deployment.actor))}</dd><dt>Received</dt><dd class="tabular">${escapeHTML(formatDate(deployment.createdAt))}</dd><dt>Started</dt><dd class="tabular">${escapeHTML(formatDate(deployment.startedAt))}</dd><dt>Finished</dt><dd class="tabular">${escapeHTML(formatDate(deployment.finishedAt))}</dd><dt>Updated</dt><dd class="tabular">${escapeHTML(formatDate(deployment.updatedAt))}</dd></dl><details class="technical-disclosure"><summary>Technical details</summary><p>Exact package, version, and provenance identifiers for verification and support.</p><dl class="technical-grid">${technicalFact("Deployment", deployment.id)}${technicalFact("Revision", deployment.revisionId)}${deployment.retryOf ? technicalFact("Retry of", deployment.retryOf) : ""}${technicalFact("Package SHA-256", deployment.packageDigest)}${technicalFact("Content SHA-256", deployment.contentHash)}${technicalFact("Artifact SHA-256", provenance?.artifactDigest)}${technicalFact("Signing key", provenance?.signingKeyId)}${technicalFact("Runtime image", provenance?.runtimeImage)}${provenance?.buildImage ? technicalFact("Build image", provenance.buildImage) : ""}</dl></details>`;
   }
 
   function updateDeploymentDiagnosis(deployment) {
@@ -1254,13 +1489,16 @@
     if (state.diagnosisTab === "output") {
       return `<div class="copy-row"><button class="button button-quiet" type="button" data-copy="output">${icon("copy")}Copy output</button></div><pre class="code-block">${escapeHTML(prettyJSON(run.result) || "This run produced no structured result.")}</pre>`;
     }
-    return `<dl class="diagnosis-facts"><dt>Automation</dt><dd>${escapeHTML(run.automationId)}</dd><dt>Revision</dt><dd class="mono">${escapeHTML(run.revisionId)}</dd><dt>Event</dt><dd class="mono">${escapeHTML(run.eventId)}</dd><dt>Created</dt><dd class="tabular">${escapeHTML(formatDate(run.createdAt))}</dd><dt>Started</dt><dd class="tabular">${escapeHTML(formatDate(run.startedAt))}</dd><dt>Finished</dt><dd class="tabular">${escapeHTML(formatDate(run.finishedAt))}</dd><dt>Attempts</dt><dd>${escapeHTML(`${run.attempt} of ${run.maxAttempts}`)}</dd></dl>`;
+    return `<dl class="diagnosis-facts"><dt>Automation</dt><dd>${escapeHTML(run.automationId)}</dd><dt>Created</dt><dd class="tabular">${escapeHTML(formatDate(run.createdAt))}</dd><dt>Started</dt><dd class="tabular">${escapeHTML(formatDate(run.startedAt))}</dd><dt>Finished</dt><dd class="tabular">${escapeHTML(formatDate(run.finishedAt))}</dd><dt>Attempts</dt><dd>${escapeHTML(`${run.attempt} of ${run.maxAttempts}`)}</dd></dl><details class="technical-disclosure"><summary>Technical details</summary><dl class="technical-grid">${technicalFact("Run", run.id)}${technicalFact("Revision", run.revisionId)}${technicalFact("Event", run.eventId)}</dl></details>`;
   }
 
   function renderRunFailure(run) {
     if (run.status !== "failed") return "";
     const error = run.error || "Werkt recorded a failed terminal state without an error message.";
-    return `<section class="run-failure" aria-labelledby="run-failure-title"><h3 id="run-failure-title">Run failed on attempt ${escapeHTML(run.attempt)} of ${escapeHTML(run.maxAttempts)}</h3><p>${escapeHTML(error)}</p><div class="run-failure-actions"><button class="button button-primary" type="button" data-diagnosis-tab-action="logs" aria-keyshortcuts="L">Open logs</button><button class="button button-quiet" type="button" data-copy-diagnostic>${icon("copy")}Copy diagnostic bundle</button><button class="button button-quiet" type="button" data-queue-diagnostic="${escapeHTML(run.automationId)}">${icon("play")}Queue diagnostic run</button><button class="section-link" type="button" data-open-help="help-recovery">Recovery guide</button></div></section>`;
+    const title = run.attempt === 0
+      ? "Run failed before execution"
+      : `Run failed after ${run.attempt} of ${run.maxAttempts} attempts`;
+    return `<section class="run-failure" aria-labelledby="run-failure-title"><h3 id="run-failure-title">${escapeHTML(title)}</h3><p>${escapeHTML(error)}</p><div class="run-failure-actions"><button class="button button-primary" type="button" data-diagnosis-tab-action="logs" aria-keyshortcuts="L">Open logs</button><button class="button button-quiet" type="button" data-copy-diagnostic>${icon("copy")}Copy diagnostic bundle</button><button class="button button-quiet" type="button" data-queue-diagnostic="${escapeHTML(run.automationId)}">${icon("play")}Queue diagnostic run</button><button class="section-link" type="button" data-open-help="help-recovery">Recovery guide</button></div></section>`;
   }
 
   function diagnosticBundle(run) {
@@ -1344,7 +1582,6 @@
     if (!automationID) return;
     runError.textContent = "";
     runPayload.removeAttribute("aria-invalid");
-    runIdempotency.removeAttribute("aria-invalid");
     let detail = state.detail?.id === automationID ? state.detail : null;
     try {
       if (!detail) detail = await api(`/api/v1/automations/${encodeURIComponent(automationID)}`);
@@ -1359,6 +1596,10 @@
     };
     runTargetAutomation.textContent = automationID;
     runTargetRevision.textContent = detail.activeRevisionId;
+    const activeRevision = detail.revisions?.find((revision) => revision.active) || detail.revisions?.[0];
+    runTargetVersion.textContent = activeRevision?.createdAt
+      ? `Deployed ${relativeTime(activeRevision.createdAt)}${activeRevision.provenance ? " · verified" : ""}`
+      : "Current deployed version";
     runTargetLifecycle.textContent = detail.enabled ? "Active" : "Paused · manual runs remain available";
     const scope = currentScope();
     runTargetEnvironment.textContent = scope.environment;
@@ -1367,9 +1608,9 @@
     runPayload.value = sourceRunID
       ? `{\n  "reason": "diagnose ${sourceRunID}"\n}`
       : '{\n  "reason": "operator diagnostic"\n}';
-    runIdempotency.value = `workspace-${automationID}-${Date.now()}`;
+    runIdempotency.textContent = `workspace-${automationID}-${Date.now()}`;
     runDialog.showModal();
-    runPayload.focus();
+    runForm.querySelector('button[type="submit"]')?.focus();
   }
 
   async function queueManualRun() {
@@ -1392,27 +1633,32 @@
     try {
       const current = await api(`/api/v1/automations/${encodeURIComponent(target.automationId)}`);
       if (current.activeRevisionId !== target.expectedRevisionId) {
-        const previous = target.expectedRevisionId;
         target.expectedRevisionId = current.activeRevisionId;
         runTargetRevision.textContent = current.activeRevisionId;
+        const activeRevision = current.revisions?.find((revision) => revision.active) || current.revisions?.[0];
+        runTargetVersion.textContent = activeRevision?.createdAt
+          ? `Deployed ${relativeTime(activeRevision.createdAt)}${activeRevision.provenance ? " · verified" : ""}`
+          : "Current deployed version";
         runTargetLifecycle.textContent = current.enabled ? "Active" : "Paused · manual runs remain available";
-        runError.textContent = `Active revision changed from ${previous} to ${current.activeRevisionId}. Review the new target, then queue again.`;
-        runTargetRevision.focus();
+        runError.textContent = "The deployed version changed while this dialog was open. Werkt updated the target; review it, then run the diagnostic again.";
+        runError.focus();
         return;
       }
       const response = await api(`/api/v1/automations/${encodeURIComponent(target.automationId)}/runs`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "Idempotency-Key": runIdempotency.value.trim(),
+          "Idempotency-Key": runIdempotency.textContent.trim(),
           "X-Werkt-Expected-Revision": target.expectedRevisionId,
         },
         body: JSON.stringify(parsed),
       });
       runDialog.close();
       showReceipt(
-        response.created ? "Manual run queued" : "Existing manual run opened",
-        `${response.runId} targets ${target.expectedRevisionId} for ${target.automationId}.`,
+        response.created ? "Diagnostic run queued" : "Existing diagnostic opened",
+        response.created
+          ? `${target.automationId} is starting against the deployed version you reviewed.`
+          : `${target.automationId} already received this diagnostic request; Werkt opened the existing run.`,
         {audit: true},
       );
       state.pendingManualRun = null;
@@ -1443,12 +1689,16 @@
       }
       state.selectedApproval = {...approval, idempotencyKey: `workspace-approval-${approval.id}-${Date.now()}`};
       approvalTitle.textContent = approval.title;
-      approvalDescription.textContent = approval.description || "Review the declared fields and exact revision before choosing an action.";
+      approvalDescription.textContent = approval.description || "Review the requested fields before choosing an action.";
       approvalScopeAutomation.textContent = approval.automationId;
       approvalScopeRevision.textContent = approval.revisionId;
       approvalScopeRequested.textContent = formatDate(approval.createdAt);
       approvalScopeExpires.textContent = `${formatDate(approval.expiresAt)} · ${relativeTime(approval.expiresAt)}`;
-      approvalFields.innerHTML = approval.fields.map(renderApprovalField).join("");
+      // Images are the evidence the editable fields are checked against, so
+      // they come first whatever order the automation declared them in.
+      const images = approval.fields.filter((field) => field.type === "image");
+      const editable = approval.fields.filter((field) => field.type !== "image");
+      approvalFields.innerHTML = [...images, ...editable].map(renderApprovalField).join("");
       approvalActions.innerHTML = `<button class="button button-quiet" type="button" data-close-dialog="approval">Cancel</button>${approval.actions.map((action) => `<button class="button ${action.style === "primary" ? "button-primary" : action.style === "danger" ? "button-danger" : "button-quiet"}" type="button" data-resolve-approval="${escapeHTML(action.id)}">${escapeHTML(action.label)}</button>`).join("")}`;
       approvalDialog.showModal();
       approvalDialog.querySelector("input, textarea, select, [data-resolve-approval]")?.focus();
@@ -1460,6 +1710,14 @@
   function renderApprovalField(field) {
     const controlID = `approval-field-${field.id}`;
     const descriptionID = `approval-field-${field.id}-description`;
+    if (field.type === "image") {
+      // Display-only: no data-approval-field, so the image is never submitted.
+      const source = typeof field.value === "string" && field.value.startsWith("data:image/jpeg;base64,") ? field.value : "";
+      const image = source
+        ? `<button class="approval-image-open" type="button" data-approval-image="${escapeHTML(field.id)}" aria-label="Open ${escapeHTML(field.label)} full size"><img src="${escapeHTML(source)}" alt="${escapeHTML(field.label)}"></button>`
+        : `<p class="field-help">The image is not available.</p>`;
+      return `<figure class="approval-field approval-image" id="${escapeHTML(controlID)}">${image}<figcaption><strong>${escapeHTML(field.label)}</strong>${field.description ? `<span class="field-help">${escapeHTML(field.description)}</span>` : ""}</figcaption></figure>`;
+    }
     const describedBy = field.description ? ` aria-describedby="${escapeHTML(descriptionID)}"` : "";
     let control = "";
     if (field.type === "textarea") control = `<textarea id="${escapeHTML(controlID)}" rows="5" data-approval-field="${escapeHTML(field.id)}"${describedBy}>${escapeHTML(field.value || "")}</textarea>`;
@@ -1468,6 +1726,15 @@
     else control = `<input id="${escapeHTML(controlID)}" type="${field.type === "number" ? "number" : "text"}" data-approval-field="${escapeHTML(field.id)}" value="${escapeHTML(field.value ?? "")}"${describedBy}>`;
     const visibleLabel = field.type === "boolean" ? "" : `<label for="${escapeHTML(controlID)}">${escapeHTML(field.label)}${field.required ? ' <span class="required-mark">Required</span>' : ""}</label>`;
     return `<div class="approval-field" data-field-required="${field.required ? "true" : "false"}">${visibleLabel}${control}${field.description ? `<p id="${escapeHTML(descriptionID)}" class="field-help">${escapeHTML(field.description)}</p>` : ""}</div>`;
+  }
+
+  function openApprovalImage(button) {
+    const image = button.querySelector("img");
+    if (!image) return;
+    imageDialogImage.src = image.src;
+    imageDialogImage.alt = image.alt;
+    imageDialogTitle.textContent = image.alt || "Approval image";
+    imageDialog.showModal();
   }
 
   function approvalFieldValues() {
@@ -1508,7 +1775,7 @@
       state.selectedApproval = null;
       showReceipt(
         actionID === "approve" ? "Approval accepted" : "Approval rejected",
-        `${approval.automationId} will resume ${approval.revisionId} in run ${response.approval.actionRunId}.`,
+        `${approval.automationId} will resume safely against the same deployed version.`,
         {audit: true},
       );
       await refreshFeed("approvals");
@@ -1526,23 +1793,25 @@
     const scope = currentScope();
     actionScopeEnvironment.textContent = scope.environment;
     actionScopeInstance.textContent = scope.instance;
-    actionScopeActor.textContent = scope.actor;
+    actionScopeActor.textContent = actorLabel(scope.actor);
+    actionScopeActor.title = scope.actor;
     if (action.kind === "rollback") {
       actionIconUse.setAttribute("href", "#icon-rollback");
-      actionTitle.textContent = "Roll back revision?";
-      actionMessage.textContent = `Werkt will make ${action.revisionId} active for ${action.automationId} and replace its effective triggers. Running jobs keep their pinned revision.`;
-      actionSubmit.textContent = "Roll back revision";
-      actionDismiss.textContent = "Keep current revision";
+      const version = revisionDisplayName(action.revisionId);
+      actionTitle.textContent = `Restore ${version}?`;
+      actionMessage.textContent = `Werkt will make the ${version} active for ${action.automationId} and restore its triggers. Work already running stays on the version it started with.`;
+      actionSubmit.textContent = "Restore version";
+      actionDismiss.textContent = "Keep current version";
     } else if (action.kind === "pause") {
       actionIconUse.setAttribute("href", "#icon-pause");
       actionTitle.textContent = `Pause ${action.automationId}?`;
-      actionMessage.textContent = "Schedule, webhook, email, and ntfy ingestion will stop. Queued and running jobs continue on their pinned revisions. Manual diagnostic runs remain available. When resumed, missed schedule intervals are not replayed.";
+      actionMessage.textContent = "New trigger events will stop. Work already queued or running will finish on the version it started with. Diagnostic runs remain available, and missed schedules are not replayed after resume.";
       actionSubmit.textContent = "Pause automation";
       actionDismiss.textContent = "Keep active";
     } else {
       actionIconUse.setAttribute("href", "#icon-stop");
       actionTitle.textContent = "Cancel deployment?";
-      actionMessage.textContent = `Werkt will stop ${action.deploymentId} at its current promotion step. Its source and diagnostics remain available for a retry.`;
+      actionMessage.textContent = "Werkt will stop this deployment at its current promotion step. Its package and diagnostics remain available for a retry.";
       actionSubmit.textContent = "Cancel deployment";
       actionDismiss.textContent = "Keep deployment running";
     }
@@ -1564,7 +1833,7 @@
           body: JSON.stringify({revisionId: action.revisionId}),
         });
         actionDialog.close();
-        showReceipt("Revision activated", `${action.automationId} now uses ${action.revisionId}. Running jobs kept their pinned revisions.`, {audit: true});
+        showReceipt("Version restored", `${action.automationId} now uses the version you selected. Work already running was not changed.`, {audit: true});
         await loadWorkspace({preserveSelection: true});
       } else if (action.kind === "pause") {
         const response = await updateAutomationEnabled(action.automationId, false);
@@ -1582,7 +1851,7 @@
         state.selectedDeployment = deployment;
         showReceipt(
           deployment.status === "cancelled" ? "Deployment cancelled" : "Deployment cancellation requested",
-          `${deployment.id} ${deployment.status === "cancelled" ? "stopped" : "is stopping at its current promotion step"}. Its source and diagnostics remain available.`,
+          `${deployment.automationId || "The package"} ${deployment.status === "cancelled" ? "stopped" : "is stopping at its current promotion step"}. Its source and diagnostics remain available.`,
           {audit: true},
         );
         await refreshDeploymentLists();
@@ -1610,7 +1879,9 @@
       });
       showReceipt(
         response.created ? "Retry queued" : "Existing retry opened",
-        `${response.deployment.id} retries the retained package from ${deploymentID}.`,
+        response.created
+          ? `${response.deployment.automationId || "The automation"} is retrying the retained package.`
+          : "Werkt opened the existing retry for this package.",
         {audit: response.created},
       );
       await refreshDeploymentLists();
@@ -1861,7 +2132,7 @@
       "automation.rolled_back": "Automation rolled back",
       "automation.paused": "Automation paused",
       "automation.resumed": "Automation resumed",
-      "run.queued_manually": "Manual run queued",
+      "run.queued_manually": "Diagnostic run queued",
     };
     return values[action] || String(action || "Activity").replaceAll(".", " ");
   }
@@ -1921,7 +2192,7 @@
     const runLogsButton = event.target.closest("[data-run-logs]");
     if (runLogsButton) { openRun(runLogsButton.dataset.runLogs, "logs"); return; }
     const runButton = event.target.closest("[data-run]");
-    if (runButton) { openRun(runButton.dataset.run); return; }
+    if (runButton) { openRun(runButton.dataset.run, ["logs", "output"].includes(runButton.dataset.runInitialTab) ? runButton.dataset.runInitialTab : "summary"); return; }
     const deploymentButton = event.target.closest("[data-deployment]");
     if (deploymentButton) { openDeployment(deploymentButton.dataset.deployment); return; }
     const auditButton = event.target.closest("[data-audit]");
@@ -1968,6 +2239,14 @@
     }
     const diagnosticRun = event.target.closest("[data-queue-diagnostic]");
     if (diagnosticRun && state.selectedRun) { openManualRun(diagnosticRun.dataset.queueDiagnostic, state.selectedRun.id); return; }
+    const copyValue = event.target.closest("[data-copy-value]");
+    if (copyValue) {
+      navigator.clipboard.writeText(copyValue.dataset.copyValue || "").then(
+        () => showToast("Copied to clipboard."),
+        () => showToast("Clipboard access was unavailable.", true),
+      );
+      return;
+    }
     const copyButton = event.target.closest("[data-copy]");
     if (copyButton && state.selectedRun) {
       const text = copyButton.dataset.copy === "logs" ? state.selectedRun.logs : prettyJSON(state.selectedRun.result);
@@ -1981,6 +2260,9 @@
       else if (state.detail) openAction({kind: "pause", automationId: state.detail.id});
       return;
     }
+    const imageButton = event.target.closest("[data-approval-image]");
+    if (imageButton) { openApprovalImage(imageButton); return; }
+    if (event.target === imageDialog || event.target === imageDialogImage) { imageDialog.close(); return; }
     if (event.target.closest("[data-open-run]")) { openManualRun(); return; }
     if (event.target.closest("[data-mobile-back]")) { closeMobileDetail(); return; }
     const closeDialog = event.target.closest("[data-close-dialog]");
@@ -1988,6 +2270,7 @@
       if (closeDialog.dataset.closeDialog === "connection") connectionDialog.close();
       else if (closeDialog.dataset.closeDialog === "run") runDialog.close();
       else if (closeDialog.dataset.closeDialog === "approval") approvalDialog.close();
+      else if (closeDialog.dataset.closeDialog === "image") imageDialog.close();
       else {
         actionDialog.close();
         state.pendingAction = null;

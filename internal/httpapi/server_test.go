@@ -279,11 +279,11 @@ func (s *fakeStore) RequestDeploymentCancellation(_ context.Context, deploymentI
 	return domain.Deployment{ID: deploymentID, Status: domain.DeploymentCancelled}, nil
 }
 
-func (s *fakeStore) RetryDeployment(_ context.Context, originalID, deploymentID, _ string, actor string) (domain.Deployment, bool, error) {
+func (s *fakeStore) RetryDeployment(_ context.Context, originalID, deploymentID, _ string, actor string, strandApprovals bool) (domain.Deployment, bool, error) {
 	if originalID == "missing" {
 		return domain.Deployment{}, false, database.ErrDeploymentNotFound
 	}
-	return domain.Deployment{ID: deploymentID, RetryOf: originalID, Status: domain.DeploymentQueued, Actor: actor}, true, nil
+	return domain.Deployment{ID: deploymentID, RetryOf: originalID, Status: domain.DeploymentQueued, Actor: actor, StrandApprovals: strandApprovals}, true, nil
 }
 
 type fakeDeploymentIntake struct {
@@ -389,7 +389,7 @@ func TestWorkspaceServesEmbeddedAssetsWithoutExposingManagementToken(t *testing.
 		}
 	}
 	contents := response.Body.String()
-	for _, marker := range []string{"Werkt workspace", "Skip to workspace", "/app/workspace.css", "/app/workspace.js"} {
+	for _, marker := range []string{"Werkt workspace", "Skip to workspace", "/app/workspace.css", "/app/config.js", "/app/workspace.js"} {
 		if !strings.Contains(contents, marker) {
 			t.Errorf("workspace omitted %q", marker)
 		}
@@ -410,6 +410,42 @@ func TestWorkspaceServesEmbeddedAssetsWithoutExposingManagementToken(t *testing.
 		}
 		if response.Body.Len() < 1000 {
 			t.Errorf("%s unexpectedly small: %d bytes", asset, response.Body.Len())
+		}
+	}
+}
+
+func TestWorkspaceAuthoringConfigurationIsKeyGated(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		enabled bool
+		want    string
+	}{
+		{name: "disabled without key", enabled: false, want: "draftingEnabled: false"},
+		{name: "enabled with key", enabled: true, want: "draftingEnabled: true"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := New(&fakeStore{}, ":0", "", WithAuthoringEnabled(test.enabled))
+			request := httptest.NewRequest(http.MethodGet, "/app/config.js", nil)
+			response := httptest.NewRecorder()
+			server.server.Handler.ServeHTTP(response, request)
+			if response.Code != http.StatusOK || response.Header().Get("Cache-Control") != "no-store" || !strings.Contains(response.Body.String(), test.want) {
+				t.Fatalf("status=%d cache=%q body=%q", response.Code, response.Header().Get("Cache-Control"), response.Body.String())
+			}
+			if strings.Contains(response.Body.String(), "TYPESAFE_API_KEY") {
+				t.Fatal("workspace configuration must expose capability state, not credential details")
+			}
+		})
+	}
+}
+
+func TestWorkspaceExplainsDisabledBYOKDrafting(t *testing.T) {
+	script, err := workspaceFiles.ReadFile("workspace/workspace.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, marker := range []string{"draftingEnabled", "Draft unavailable", "TYPESAFE_API_KEY is not configured", "BYOK drafting is off"} {
+		if !strings.Contains(string(script), marker) {
+			t.Errorf("workspace script omitted disabled drafting state %q", marker)
 		}
 	}
 }
@@ -447,6 +483,9 @@ func TestWorkspaceClientKeepsOperationalStateAuthoritative(t *testing.T) {
 		"records loaded",
 		"window.addEventListener(\"popstate\"",
 		"data-relative-time",
+		"runHistorySummary",
+		"Technical details",
+		"Test run",
 	} {
 		if !strings.Contains(string(script), marker) {
 			t.Errorf("workspace client omitted operational-state contract %q", marker)
@@ -457,7 +496,7 @@ func TestWorkspaceClientKeepsOperationalStateAuthoritative(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, marker := range []string{`data-enabled-filter="failed"`, `aria-pressed="true"`, `id="inventory-results"`, `data-view="approvals"`, `id="approval-dialog"`} {
+	for _, marker := range []string{`data-enabled-filter="failed"`, `aria-pressed="true"`, `id="inventory-results"`, `data-view="approvals"`, `id="approval-dialog"`, `Advanced event options`, `id="run-target-version"`} {
 		if !strings.Contains(string(markup), marker) {
 			t.Errorf("workspace markup omitted inventory-state contract %q", marker)
 		}
@@ -679,7 +718,7 @@ func TestGitHubWebhookVerifiesProviderSignatureAndUsesSignedBodyForIdempotency(t
 }
 
 func TestZoomWebhookAnswersValidationChallengeWithoutQueuingRun(t *testing.T) {
-	const webhookSecret = "zoom-webhook-secret-at-least-32-bytes"
+	const webhookSecret = "zoom-provider-token-22"
 	store := &fakeStore{ingressConfig: json.RawMessage(`{"provider":"zoom","secret":"tests/zoom-webhook"}`)}
 	server := New(store, ":0", "", WithSecretManager(testSecretManager(map[string]string{"tests/zoom-webhook": webhookSecret})))
 	body := []byte(`{"event":"endpoint.url_validation","payload":{"plainToken":"zoom-plain-token"}}`)
@@ -707,7 +746,7 @@ func TestZoomWebhookAnswersValidationChallengeWithoutQueuingRun(t *testing.T) {
 }
 
 func TestZoomWebhookVerifiesProviderSignatureAndUsesBodyForIdempotency(t *testing.T) {
-	const webhookSecret = "zoom-webhook-secret-at-least-32-bytes"
+	const webhookSecret = "zoom-provider-token-22"
 	store := &fakeStore{ingressConfig: json.RawMessage(`{"provider":"zoom","secret":"tests/zoom-webhook"}`)}
 	server := New(store, ":0", "", WithSecretManager(testSecretManager(map[string]string{"tests/zoom-webhook": webhookSecret})))
 	body := []byte(`{"event":"recording.completed","payload":{"object":{"uuid":"recording-42"}}}`)
@@ -936,8 +975,22 @@ func TestDeploymentLifecycleMutationsAndRollbackAreAgentAccessible(t *testing.T)
 	request.Header.Set("X-Werkt-Actor", "agent:repair")
 	response = httptest.NewRecorder()
 	server.server.Handler.ServeHTTP(response, request)
-	if response.Code != http.StatusAccepted || !strings.Contains(response.Body.String(), `"retryOf":"dep_failed"`) {
+	if response.Code != http.StatusAccepted || !strings.Contains(response.Body.String(), `"retryOf":"dep_failed"`) ||
+		strings.Contains(response.Body.String(), `"strandApprovals"`) {
 		t.Fatalf("retry status=%d body=%s", response.Code, response.Body.String())
+	}
+
+	for header, want := range map[string]int{"true": http.StatusAccepted, "false": http.StatusAccepted, "yes": http.StatusBadRequest, "1": http.StatusBadRequest} {
+		request = httptest.NewRequest(http.MethodPost, "/api/v1/deployments/dep_failed/retry", nil)
+		request.Header.Set("Authorization", "Bearer management-secret")
+		request.Header.Set("Idempotency-Key", "repair-strand-"+header)
+		request.Header.Set("X-Werkt-Strand-Approvals", header)
+		response = httptest.NewRecorder()
+		server.server.Handler.ServeHTTP(response, request)
+		stranded := strings.Contains(response.Body.String(), `"strandApprovals":true`)
+		if response.Code != want || stranded != (header == "true") {
+			t.Fatalf("retry with strand header %q status=%d body=%s, want %d", header, response.Code, response.Body.String(), want)
+		}
 	}
 
 	request = httptest.NewRequest(http.MethodPost, "/api/v1/automations/example/rollback", strings.NewReader(`{"revisionId":"rev_previous"}`))
