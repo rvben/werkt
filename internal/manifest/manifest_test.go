@@ -1,6 +1,7 @@
 package manifest_test
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -89,6 +90,33 @@ func TestValidateRequiresSerializedRunsForTransactionalState(t *testing.T) {
 	value.Execution.Concurrency = "forbid"
 	if err := manifest.Validate(value); err != nil {
 		t.Fatalf("Validate() error = %v", err)
+	}
+}
+
+func TestValidateBoundsRetries(t *testing.T) {
+	validate := func(retries int) error {
+		return manifest.Validate(domain.Manifest{
+			APIVersion: "werkt.dev/v1",
+			Kind:       "Automation",
+			Metadata:   domain.Metadata{Name: "retried", Project: "personal"},
+			Triggers:   []domain.Trigger{{ID: "hourly", Type: "schedule", Config: map[string]any{"cron": "0 * * * *"}}},
+			Runtime:    domain.Runtime{Language: "python", Command: []string{"python3", "main.py"}},
+			Execution:  domain.Execution{Retries: retries},
+		})
+	}
+	// The attempt limit, one more than the retries, is stored in 32 bits.
+	for _, retries := range []int{0, 1, math.MaxInt32 - 1} {
+		if err := validate(retries); err != nil {
+			t.Errorf("Validate() with %d retries error = %v", retries, err)
+		}
+	}
+	for retries, want := range map[int]string{
+		-1:            "execution.retries cannot be negative",
+		math.MaxInt32: "execution.retries cannot exceed 2147483646",
+	} {
+		if err := validate(retries); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("Validate() with %d retries error = %v, want %q", retries, err, want)
+		}
 	}
 }
 

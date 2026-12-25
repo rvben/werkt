@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -21,6 +22,10 @@ import (
 )
 
 const Filename = "automation.yaml"
+
+// A run stores its attempt limit, the retries plus the first attempt, in a
+// 32-bit column.
+const maxRetries = math.MaxInt32 - 1
 
 var identifier = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
 var environmentName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -236,6 +241,9 @@ func Validate(value domain.Manifest) error {
 	}
 	if value.Execution.Retries < 0 {
 		problems = append(problems, "execution.retries cannot be negative")
+	}
+	if value.Execution.Retries > maxRetries {
+		problems = append(problems, fmt.Sprintf("execution.retries cannot exceed %d", maxRetries))
 	}
 	if value.Execution.Concurrency != "" && value.Execution.Concurrency != "allow" && value.Execution.Concurrency != "forbid" {
 		problems = append(problems, "execution.concurrency must be allow or forbid")
