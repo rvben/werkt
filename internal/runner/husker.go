@@ -92,8 +92,8 @@ type HuskerRunner struct {
 	client            *http.Client
 	secrets           SecretResolver
 	maxStateBytes     int
-	imageMu           sync.Mutex
-	resolvedImages    map[string]string
+	imageMu           sync.Mutex // guards the images map, not the images in it
+	images            map[string]*catalogImage
 	toolConfig        toolEnvironmentConfig
 	requestCeiling    time.Duration
 	sleep             func(context.Context, time.Duration) error
@@ -150,7 +150,7 @@ func NewHuskerRunner(config HuskerConfig) (*HuskerRunner, error) {
 		client:            config.HTTPClient,
 		secrets:           config.Secrets,
 		maxStateBytes:     automationStateLimit(config.MaxAutomationStateBytes),
-		resolvedImages:    make(map[string]string),
+		images:            make(map[string]*catalogImage),
 		toolConfig: toolEnvironmentConfig{
 			BaseImage: config.ToolBaseImage, BaseDigest: config.ToolBaseDigest,
 			Platform: config.ToolPlatform, MisePath: config.MisePath,
@@ -360,29 +360,56 @@ func runtimeNetwork(runtime domain.Runtime) string {
 	return "none"
 }
 
+// catalogImage serializes the work on one image in Husker's catalog. It is
+// locked while lock holds a value.
+type catalogImage struct {
+	lock     chan struct{}
+	resolved bool // the image is known to be in the catalog; guarded by lock
+}
+
+func (i *catalogImage) unlock() { <-i.lock }
+
+// lockImage waits for whoever is importing or preparing the image called name,
+// so that this happens once. That can take many minutes, so work on another
+// image is not held up, and the wait ends when ctx does.
+func (r *HuskerRunner) lockImage(ctx context.Context, name string) (*catalogImage, error) {
+	r.imageMu.Lock()
+	image, ok := r.images[name]
+	if !ok {
+		image = &catalogImage{lock: make(chan struct{}, 1)}
+		r.images[name] = image
+	}
+	r.imageMu.Unlock()
+	select {
+	case image.lock <- struct{}{}:
+		return image, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 // ensureOCIImage imports a digest-pinned OCI reference under a bounded,
 // deterministic catalog name before VM creation. Husker otherwise derives a
 // catalog name directly from the reference, which can exceed its 64-character
 // resource-name limit for immutable references.
 func (r *HuskerRunner) ensureOCIImage(ctx context.Context, reference string) (string, error) {
-	r.imageMu.Lock()
-	defer r.imageMu.Unlock()
-
-	if name, ok := r.resolvedImages[reference]; ok {
-		return name, nil
-	}
-	if err := ctx.Err(); err != nil {
+	name := huskerImageName(reference)
+	image, err := r.lockImage(ctx, name)
+	if err != nil {
 		return "", err
 	}
+	defer image.unlock()
+	if image.resolved {
+		return name, nil
+	}
 
-	name := huskerImageName(reference)
 	var existing imageResponse
-	err := r.doJSON(ctx, http.MethodGet, "/v1/images/"+url.PathEscape(name), nil, http.StatusOK, &existing)
+	err = r.doJSON(ctx, http.MethodGet, "/v1/images/"+url.PathEscape(name), nil, http.StatusOK, &existing)
 	if err == nil {
 		if err := verifyHuskerImage(existing, name, reference); err != nil {
 			return "", err
 		}
-		r.resolvedImages[reference] = name
+		image.resolved = true
 		return name, nil
 	}
 	var apiErr *huskerAPIError
@@ -404,7 +431,7 @@ func (r *HuskerRunner) ensureOCIImage(ctx context.Context, reference string) (st
 	if err := verifyHuskerImage(imported, name, reference); err != nil {
 		return "", err
 	}
-	r.resolvedImages[reference] = name
+	image.resolved = true
 	return name, nil
 }
 

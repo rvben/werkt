@@ -38,11 +38,11 @@ func (r *HuskerRunner) PrepareManifest(ctx context.Context, value domain.Manifes
 }
 
 func (r *HuskerRunner) ensureToolImage(parent context.Context, environment *domain.ResolvedToolEnvironment) error {
-	r.imageMu.Lock()
-	defer r.imageMu.Unlock()
-	if err := parent.Err(); err != nil {
+	image, err := r.lockImage(parent, environment.Image)
+	if err != nil {
 		return err
 	}
+	defer image.unlock()
 	timeout := r.toolConfig.PrepareTimeout
 	if timeout <= 0 {
 		timeout = 20 * time.Minute
@@ -62,7 +62,7 @@ func (r *HuskerRunner) ensureToolImage(parent context.Context, environment *doma
 	}
 
 	var existing imageResponse
-	err := r.doJSON(ctx, http.MethodGet, "/v1/images/"+url.PathEscape(environment.Image), nil, http.StatusOK, &existing)
+	err = r.doJSON(ctx, http.MethodGet, "/v1/images/"+url.PathEscape(environment.Image), nil, http.StatusOK, &existing)
 	if err == nil {
 		if err := verifyResolvedToolImage(existing, environment, false); err != nil {
 			return err
