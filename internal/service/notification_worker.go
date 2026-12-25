@@ -37,7 +37,7 @@ func (w *NotificationWorker) Run(ctx context.Context) {
 	ticker := time.NewTicker(w.pollInterval)
 	defer ticker.Stop()
 	for {
-		if err := w.runOnce(ctx); err != nil && ctx.Err() == nil {
+		if err := contained(func() error { return w.runOnce(ctx) }); err != nil && ctx.Err() == nil {
 			slog.Error("notification worker iteration failed", "worker", w.id, "error", err)
 		}
 		select {

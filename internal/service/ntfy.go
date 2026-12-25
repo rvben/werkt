@@ -64,7 +64,7 @@ func (r *NtfyReconciler) Run(ctx context.Context) {
 	defer ticker.Stop()
 	defer r.stopAll()
 	for {
-		if err := r.reconcile(ctx); err != nil && ctx.Err() == nil {
+		if err := contained(func() error { return r.reconcile(ctx) }); err != nil && ctx.Err() == nil {
 			slog.Error("ntfy reconciliation failed", "error", err)
 		}
 		select {
@@ -117,7 +117,7 @@ func (r *NtfyReconciler) subscribe(ctx context.Context, definition domain.Trigge
 	}
 	backoff := time.Second
 	for ctx.Err() == nil {
-		err := r.consume(ctx, definition, config)
+		err := contained(func() error { return r.consume(ctx, definition, config) })
 		if ctx.Err() != nil {
 			return
 		}

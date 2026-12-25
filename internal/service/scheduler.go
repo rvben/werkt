@@ -21,7 +21,11 @@ func (s *Scheduler) Run(ctx context.Context) {
 	ticker := time.NewTicker(s.pollInterval)
 	defer ticker.Stop()
 	for {
-		count, err := s.store.EnqueueDueSchedules(ctx, time.Now(), 100)
+		var count int
+		err := contained(func() (err error) {
+			count, err = s.store.EnqueueDueSchedules(ctx, time.Now(), 100)
+			return err
+		})
 		if err != nil && ctx.Err() == nil {
 			slog.Error("scheduler iteration failed", "error", err)
 		}

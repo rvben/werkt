@@ -149,6 +149,10 @@ A run or deployment whose stored record cannot be read fails before anything
 is executed. The error starts with `read run` or `read deployment` and names
 the unreadable part.
 
+A panic in Werkt itself while it handles a run or deployment fails only that
+run or deployment. The error starts with `panic:`, and the server log has the
+stack trace.
+
 Standard output and error are redacted against the exact secrets resolved for that attempt, then bounded to 1 MiB and persisted as run logs. Bytes that are not UTF-8 text, and NUL, are stored as the replacement character U+FFFD. A non-zero exit fails the attempt. Exit code 124 is treated as a timeout. The runtime language is not part of this protocol.
 
 ## Husker attempt lifecycle

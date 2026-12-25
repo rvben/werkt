@@ -26,7 +26,7 @@ func (w *DeploymentWorker) Run(ctx context.Context) {
 	ticker := time.NewTicker(w.pollInterval)
 	defer ticker.Stop()
 	for {
-		if err := w.runOnce(ctx); err != nil && ctx.Err() == nil {
+		if err := contained(func() error { return w.runOnce(ctx) }); err != nil && ctx.Err() == nil {
 			slog.Error("deployment worker iteration failed", "worker", w.id, "error", err)
 		}
 		select {
@@ -47,7 +47,7 @@ func (w *DeploymentWorker) runOnce(ctx context.Context) error {
 	monitorDone := make(chan struct{})
 	go w.monitor(executionContext, cancelExecution, deployment.ID, monitorDone)
 
-	deploymentErr := w.process(executionContext, *deployment)
+	deploymentErr := contained(func() error { return w.process(executionContext, *deployment) })
 	cause := context.Cause(executionContext)
 	checkContext, cancelCheck := context.WithTimeout(context.Background(), 2*time.Second)
 	requested, checkErr := w.store.DeploymentCancellationRequested(checkContext, deployment.ID, w.id)

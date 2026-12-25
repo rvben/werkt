@@ -38,7 +38,7 @@ func (w *Worker) Run(ctx context.Context) {
 	ticker := time.NewTicker(w.pollInterval)
 	defer ticker.Stop()
 	for {
-		if err := w.runOnce(ctx); err != nil && !(ctx.Err() != nil && errors.Is(err, context.Canceled)) {
+		if err := contained(func() error { return w.runOnce(ctx) }); err != nil && !(ctx.Err() != nil && errors.Is(err, context.Canceled)) {
 			slog.Error("worker iteration failed", "worker", w.id, "error", err)
 		}
 		select {
@@ -58,7 +58,11 @@ func (w *Worker) runOnce(ctx context.Context) error {
 	executionContext, cancelExecution := context.WithCancelCause(ctx)
 	renewalDone := make(chan struct{})
 	go w.renewLease(executionContext, cancelExecution, run.ID, renewalDone)
-	result, executeErr := w.executor.Execute(executionContext, *run)
+	var result runner.Result
+	executeErr := contained(func() (err error) {
+		result, err = w.executor.Execute(executionContext, *run)
+		return err
+	})
 	// An attempt counts as interrupted only when its error comes from the
 	// shutdown's cancellation. One that failed on its own is recorded as a
 	// failure even if shutdown began while it was reporting it.
@@ -89,7 +93,10 @@ func (w *Worker) runOnce(ctx context.Context) error {
 		slog.Warn(message, "run", run.ID, "automation", run.AutomationID, "error", executeErr)
 		return nil
 	}
-	if err := w.store.CompleteRun(outcomeContext, *run, w.id, result.Logs, result.Output, result.State, result.Control); err != nil {
+	err = contained(func() error {
+		return w.store.CompleteRun(outcomeContext, *run, w.id, result.Logs, result.Output, result.State, result.Control)
+	})
+	if err != nil {
 		// These say nothing about the outcome itself. The run stays leased and
 		// is repeated when the lease expires, with the state of that moment.
 		if errors.Is(err, database.ErrRunLeaseLost) || errors.Is(err, database.ErrAutomationStateConflict) || database.IsTemporary(err) {

@@ -2135,6 +2135,12 @@ func (s *Store) FailDeployment(ctx context.Context, deploymentID, workerID strin
 	if err != nil {
 		return err
 	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE deployment_steps SET status = $3, error = $4, finished_at = now()
+		WHERE deployment_id = $1 AND status = $2`,
+		deploymentID, domain.DeploymentStepRunning, domain.DeploymentStepFailed, message); err != nil {
+		return err
+	}
 	if automationID != "" {
 		if err := insertAuditEvent(ctx, tx, "deployment.failed", automationID, actor, map[string]any{
 			"deploymentId":  deploymentID,

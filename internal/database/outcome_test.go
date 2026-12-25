@@ -189,3 +189,38 @@ func TestADeploymentThatCannotBeReadIsFailed(t *testing.T) {
 		t.Fatalf("deployment = %s: %s", value.Status, value.Error)
 	}
 }
+
+type panickingExecutor struct{}
+
+func (panickingExecutor) Execute(context.Context, domain.RunnableRun) (runner.Result, error) {
+	panic("executor lost its mind")
+}
+
+func TestAPanicWhileRunningFailsThatRun(t *testing.T) {
+	ctx := testContext(t)
+	plane := newControlPlane(t, ctx)
+	plane.submit(t, ctx, "dep-panic", manifestFor("panic", shellRuntime), "true")
+	if value := plane.deployed(t, ctx, "dep-panic"); value.Status != domain.DeploymentSucceeded {
+		t.Fatalf("deployment = %s: %s", value.Status, value.Error)
+	}
+	run := plane.finished(t, ctx, panickingExecutor{}, plane.start(t, ctx, "panic", "run"))
+	if run.Status != domain.RunFailed || !strings.Contains(run.Error, "executor lost its mind") {
+		t.Fatalf("run = %s after %d attempts: %s", run.Status, run.Attempt, run.Error)
+	}
+}
+
+func TestAPanicWhileDeployingFailsThatDeployment(t *testing.T) {
+	ctx := testContext(t)
+	plane := newControlPlane(t, ctx)
+	plane.submit(t, ctx, "dep-panic", manifestFor("panic", shellRuntime), "true")
+	plane.deployer = service.NewDeployer(plane.store, plane.dataDir, nil, nil, func(context.Context, domain.Manifest) (domain.Manifest, error) {
+		panic("deployer lost its mind")
+	})
+	value := plane.deployed(t, ctx, "dep-panic")
+	if value.Status != domain.DeploymentFailed || !strings.Contains(value.Error, "deployer lost its mind") {
+		t.Fatalf("deployment = %s: %s", value.Status, value.Error)
+	}
+	if len(value.Steps) != 1 || value.Steps[0].Status != domain.DeploymentStepFailed || value.Steps[0].FinishedAt == nil || value.Steps[0].Error != value.Error {
+		t.Fatalf("steps = %+v", value.Steps)
+	}
+}
