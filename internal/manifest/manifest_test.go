@@ -92,6 +92,31 @@ func TestValidateRequiresSerializedRunsForTransactionalState(t *testing.T) {
 	}
 }
 
+func TestValidateReportsUnusableSchedules(t *testing.T) {
+	validate := func(cron string) error {
+		return manifest.Validate(domain.Manifest{
+			APIVersion: "werkt.dev/v1",
+			Kind:       "Automation",
+			Metadata:   domain.Metadata{Name: "scheduled", Project: "personal"},
+			Triggers:   []domain.Trigger{{ID: "timer", Type: "schedule", Config: map[string]any{"cron": cron}}},
+			Runtime:    domain.Runtime{Language: "python", Command: []string{"python3", "main.py"}},
+		})
+	}
+	for _, cron := range []string{"0 8 * * *", "TZ=UTC 0 8 * * *", "@daily"} {
+		if err := validate(cron); err != nil {
+			t.Errorf("Validate() with cron %q error = %v", cron, err)
+		}
+	}
+	for cron, want := range map[string]string{
+		"0 25 * * *": "end of range (25)",
+		"TZ=UTC":     "the cron fields must follow the time zone",
+	} {
+		if err := validate(cron); err == nil || !strings.Contains(err.Error(), "triggers[0].config.cron is invalid: ") || !strings.Contains(err.Error(), want) {
+			t.Errorf("Validate() with cron %q error = %v, want %q", cron, err, want)
+		}
+	}
+}
+
 func TestValidateRejectsUnsafeEgressPolicies(t *testing.T) {
 	base := domain.Manifest{
 		APIVersion: "werkt.dev/v1",

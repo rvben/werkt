@@ -18,9 +18,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/robfig/cron/v3"
 	"github.com/rvben/werkt/internal/domain"
 	provenancepkg "github.com/rvben/werkt/internal/provenance"
+	"github.com/rvben/werkt/internal/schedule"
 )
 
 var (
@@ -2291,11 +2291,7 @@ func nextSchedule(config map[string]any, after time.Time) (time.Time, error) {
 		}
 		location = loaded
 	}
-	schedule, err := cron.ParseStandard(expression)
-	if err != nil {
-		return time.Time{}, err
-	}
-	return schedule.Next(after.In(location)), nil
+	return schedule.Next(expression, after.In(location))
 }
 
 func retryDelay(attempt int) time.Duration {

@@ -15,8 +15,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/robfig/cron/v3"
 	"github.com/rvben/werkt/internal/domain"
+	"github.com/rvben/werkt/internal/schedule"
 	"gopkg.in/yaml.v3"
 )
 
@@ -83,7 +83,7 @@ func Validate(value domain.Manifest) error {
 			expression, _ := trigger.Config["cron"].(string)
 			if expression == "" {
 				problems = append(problems, path+".config.cron is required")
-			} else if _, err := cron.ParseStandard(expression); err != nil {
+			} else if _, err := schedule.Next(expression, time.Now()); err != nil {
 				problems = append(problems, path+".config.cron is invalid: "+err.Error())
 			}
 			if raw, exists := trigger.Config["timezone"]; exists {

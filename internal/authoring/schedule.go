@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/robfig/cron/v3"
+	"github.com/rvben/werkt/internal/schedule"
 )
 
 // ErrUnclearSchedule reports a request for a schedule that Werkt cannot read
@@ -22,16 +22,16 @@ func unclearSchedule(reason string) error {
 }
 
 func validateCron(expression string) error {
-	// The cron library also takes "@daily" and a "TZ=" prefix, and it panics on a
-	// prefix that stands alone.
+	// A manifest may also hold "@daily" or a "TZ=" prefix, but a draft keeps its
+	// timezone in a field of its own.
 	if len(strings.Fields(expression)) != 5 {
 		return errors.New("invalid cron schedule: it must have the five fields MINUTE HOUR DAY MONTH WEEKDAY")
 	}
-	schedule, err := cron.ParseStandard(expression)
+	next, err := schedule.Next(expression, time.Now())
 	if err != nil {
 		return fmt.Errorf("invalid cron schedule: %w", err)
 	}
-	if schedule.Next(time.Now()).IsZero() {
+	if next.IsZero() {
 		return errors.New("invalid cron schedule: its date never occurs")
 	}
 	return nil

@@ -24,6 +24,32 @@ func (b *recordingBuilder) Build(_ context.Context, directory string, _ domain.M
 	return os.WriteFile(filepath.Join(directory, "built.txt"), []byte("immutable output\n"), 0o640)
 }
 
+// The deployment worker prepares packages inside the server process, so a panic
+// here stops every automation.
+func TestPrepareRefusesACronWithOnlyATimeZone(t *testing.T) {
+	source := t.TempDir()
+	if err := os.WriteFile(filepath.Join(source, "automation.yaml"), []byte(`apiVersion: werkt.dev/v1
+kind: Automation
+metadata:
+  name: zone-only
+  project: tests
+triggers:
+  - id: timer
+    type: schedule
+    config:
+      cron: "TZ=UTC"
+runtime:
+  language: python
+  command: [python3, main.py]
+`), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	_, err := (&Deployer{}).Prepare(context.Background(), source)
+	if err == nil || !strings.Contains(err.Error(), "triggers[0].config.cron is invalid") {
+		t.Fatalf("Prepare() error = %v", err)
+	}
+}
+
 func TestBuildArtifactAttestsPublishedTreeAndRefusesTamperedReuse(t *testing.T) {
 	attestor, err := provenance.NewAttestor(base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{4}, 32)))
 	if err != nil {
