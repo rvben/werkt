@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -17,6 +19,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/rvben/werkt/internal/domain"
 	provenancepkg "github.com/rvben/werkt/internal/provenance"
@@ -1901,6 +1904,23 @@ func truncateDiagnostic(value, label string) string {
 		return StorableText(value)
 	}
 	return StorableText(value[:limit]) + "\n[" + label + " truncated]"
+}
+
+// IsTemporary reports whether an error says something about the database at
+// that moment rather than about the statement, so the same one may succeed
+// later: the connection failed, or the server was busy, full or stopping.
+func IsTemporary(err error) bool {
+	if refused, ok := errors.AsType[*pgconn.PgError](err); ok {
+		for _, class := range []string{"08", "40", "53", "55", "57", "58"} {
+			if strings.HasPrefix(refused.Code, class) {
+				return true
+			}
+		}
+		return false
+	}
+	_, connecting := errors.AsType[*pgconn.ConnectError](err)
+	_, network := errors.AsType[net.Error](err)
+	return connecting || network || pgconn.SafeToRetry(err) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 // StorableText replaces what a PostgreSQL text column refuses: bytes that are

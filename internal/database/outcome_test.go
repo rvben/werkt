@@ -1,10 +1,14 @@
 package database_test
 
 import (
+	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rvben/werkt/internal/domain"
+	"github.com/rvben/werkt/internal/runner"
+	"github.com/rvben/werkt/internal/service"
 )
 
 func TestARunWhoseLogsAreNotTextIsRecorded(t *testing.T) {
@@ -29,6 +33,103 @@ func TestARunWhoseLogsAreNotTextIsRecorded(t *testing.T) {
 				t.Fatalf("logs end with %q", run.Logs[max(0, len(run.Logs)-60):])
 			}
 		})
+	}
+}
+
+func TestARunWhoseOutcomeIsRefusedFails(t *testing.T) {
+	for name, script := range map[string]string{
+		"result with nul":       `printf '{"a":"\\u0000"}' > "$WERKT_RESULT_PATH"`,
+		"result with surrogate": `printf '{"a":"\\ud800"}' > "$WERKT_RESULT_PATH"`,
+		"result with exponent":  `printf '{"a":1e999999}' > "$WERKT_RESULT_PATH"`,
+		"notification with nul": `printf '{"notifications":[{"key":"k","title":"a\\u0000b","body":"b"}]}' > "$WERKT_CONTROL_PATH"`,
+		"defer with nul":        `printf '{"defer":{"key":"k","until":"%s","data":{"a":"\\u0000"}}}' "$(date -u -v+1d +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d '+1 day' +%Y-%m-%dT%H:%M:%SZ)" > "$WERKT_CONTROL_PATH"`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := testContext(t)
+			plane := newControlPlane(t, ctx)
+			plane.submit(t, ctx, "dep-outcome", manifestFor("outcome", shellRuntime), script)
+			if value := plane.deployed(t, ctx, "dep-outcome"); value.Status != domain.DeploymentSucceeded {
+				t.Fatalf("deployment = %s: %s", value.Status, value.Error)
+			}
+			run := plane.finished(t, ctx, plane.executor, plane.start(t, ctx, "outcome", "run"))
+			if run.Status != domain.RunFailed || run.Attempt != 1 || !strings.HasPrefix(run.Error, "record run outcome: ") {
+				t.Fatalf("run = %s after %d attempts: %s", run.Status, run.Attempt, run.Error)
+			}
+		})
+	}
+}
+
+type executorFunc func(context.Context, domain.RunnableRun) (runner.Result, error)
+
+func (f executorFunc) Execute(ctx context.Context, run domain.RunnableRun) (runner.Result, error) {
+	return f(ctx, run)
+}
+
+// These say nothing about the outcome itself, so the run is repeated when its
+// lease expires, even without a retry left.
+func TestATemporaryErrorDoesNotFailARun(t *testing.T) {
+	refuse := func(statement string) string {
+		return `CREATE FUNCTION refuse_outcome() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ` + statement + ` RETURN NEW; END $$;
+			CREATE TRIGGER refuse_outcome BEFORE UPDATE ON runs FOR EACH ROW WHEN (NEW.status = 'succeeded') EXECUTE FUNCTION refuse_outcome()`
+	}
+	const accept = `DROP FUNCTION IF EXISTS refuse_outcome CASCADE`
+	for name, disturb := range map[string]string{
+		"deadlock":        refuse(`RAISE EXCEPTION 'deadlock detected' USING ERRCODE = '40P01';`),
+		"lost connection": refuse(`PERFORM pg_terminate_backend(pg_backend_pid()); PERFORM pg_sleep(1);`),
+		"newer state":     `INSERT INTO automation_state (automation_id, version, value, updated_by_run_id) SELECT automation_id, 1, '{}', id FROM runs`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := testContext(t)
+			plane := newControlPlane(t, ctx)
+			change := func(statement string) {
+				if _, err := plane.admin.Exec(context.WithoutCancel(ctx), statement); err != nil {
+					t.Error(err)
+				}
+			}
+			t.Cleanup(func() { change(accept) })
+			plane.submit(t, ctx, "dep-temporary", manifestFor("temporary", shellRuntime+"execution:\n  concurrency: forbid\n  state:\n    enabled: true\n"), "true")
+			if value := plane.deployed(t, ctx, "dep-temporary"); value.Status != domain.DeploymentSucceeded {
+				t.Fatalf("deployment = %s: %s", value.Status, value.Error)
+			}
+			id := plane.start(t, ctx, "temporary", "run")
+			worker := service.NewWorker(plane.store, executorFunc(func(ctx context.Context, run domain.RunnableRun) (runner.Result, error) {
+				if run.Attempt == 1 {
+					change(disturb)
+				} else {
+					change(accept)
+				}
+				return plane.executor.Execute(ctx, run)
+			}), "worker", 10*time.Millisecond)
+			var run domain.Run
+			until(t, ctx, worker.Run, func() bool {
+				change(`UPDATE runs SET lease_expires_at = now() - interval '1 second' WHERE status = 'running'`)
+				var err error
+				if run, err = plane.store.GetRun(ctx, id); err != nil {
+					t.Fatal(err)
+				}
+				return run.FinishedAt != nil
+			})
+			if run.Status != domain.RunSucceeded || run.Attempt != 2 {
+				t.Fatalf("run = %s after %d attempts: %s", run.Status, run.Attempt, run.Error)
+			}
+		})
+	}
+}
+
+func TestARunThatReusesAnApprovalKeyFails(t *testing.T) {
+	ctx := testContext(t)
+	plane := newControlPlane(t, ctx)
+	script := `printf '{"approval":{"key":"same","title":"T","actions":[{"id":"approve","label":"Yes"}],"expiresAt":"%s"}}' "$(date -u -v+1d +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d '+1 day' +%Y-%m-%dT%H:%M:%SZ)" > "$WERKT_CONTROL_PATH"`
+	plane.submit(t, ctx, "dep-approval", manifestFor("approval", shellRuntime), script)
+	if value := plane.deployed(t, ctx, "dep-approval"); value.Status != domain.DeploymentSucceeded {
+		t.Fatalf("deployment = %s: %s", value.Status, value.Error)
+	}
+	if run := plane.finished(t, ctx, plane.executor, plane.start(t, ctx, "approval", "first")); run.Status != domain.RunSucceeded {
+		t.Fatalf("first run = %s: %s", run.Status, run.Error)
+	}
+	run := plane.finished(t, ctx, plane.executor, plane.start(t, ctx, "approval", "second"))
+	if run.Status != domain.RunFailed || !strings.Contains(run.Error, "approval key was already used") {
+		t.Fatalf("second run = %s after %d attempts: %s", run.Status, run.Attempt, run.Error)
 	}
 }
 

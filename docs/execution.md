@@ -138,6 +138,13 @@ cannot leave behind a timer, approval, or notification. Malformed data, past or 
 times, duplicate fields, or undeclared action shapes fail the attempt instead
 of guessing intent.
 
+An outcome the database refuses also fails the attempt, and none of it is
+kept. Examples are a result, state, or control text that contains the JSON
+escape `\u0000`, and an approval key this automation already used. The run
+error starts with `record run outcome:`, and the usual retry policy applies.
+A temporary database error, or state that changed while the run was busy, does
+not fail the attempt: the run is repeated when its lease expires.
+
 Standard output and error are redacted against the exact secrets resolved for that attempt, then bounded to 1 MiB and persisted as run logs. Bytes that are not UTF-8 text, and NUL, are stored as the replacement character U+FFFD. A non-zero exit fails the attempt. Exit code 124 is treated as a timeout. The runtime language is not part of this protocol.
 
 ## Husker attempt lifecycle

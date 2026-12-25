@@ -90,7 +90,20 @@ func (w *Worker) runOnce(ctx context.Context) error {
 		return nil
 	}
 	if err := w.store.CompleteRun(outcomeContext, *run, w.id, result.Logs, result.Output, result.State, result.Control); err != nil {
-		return err
+		// These say nothing about the outcome itself. The run stays leased and
+		// is repeated when the lease expires, with the state of that moment.
+		if errors.Is(err, database.ErrRunLeaseLost) || errors.Is(err, database.ErrAutomationStateConflict) || database.IsTemporary(err) {
+			return fmt.Errorf("record outcome of run %s: %w", run.ID, err)
+		}
+		// Left leased, the run would be claimed again when the lease expires
+		// and repeat its side effects at every expiry, whatever its retry
+		// limit. An outcome that cannot be recorded is a failed attempt.
+		err = fmt.Errorf("record run outcome: %w", err)
+		if failErr := w.store.FailRun(outcomeContext, run.Run, w.id, result.Logs, err); failErr != nil {
+			return errors.Join(err, failErr)
+		}
+		slog.Warn("run failed", "run", run.ID, "automation", run.AutomationID, "error", err)
+		return nil
 	}
 	slog.Info("run succeeded", "run", run.ID, "automation", run.AutomationID)
 	return nil
