@@ -846,7 +846,7 @@ func (s *Store) CompleteRun(ctx context.Context, run domain.RunnableRun, workerI
 			finished_at = now(), lease_owner = NULL, lease_expires_at = NULL,
 			replay_state = NULL, replay_state_version = NULL
 		WHERE id = $1 AND status = 'running' AND lease_owner = $4`,
-		run.ID, logs, nullableJSON(result), workerID)
+		run.ID, StorableText(logs), nullableJSON(result), workerID)
 	if err != nil {
 		return err
 	}
@@ -1016,7 +1016,7 @@ func (s *Store) FailRun(ctx context.Context, run domain.Run, workerID, logs stri
 	defer tx.Rollback(ctx) //nolint:errcheck
 	status := domain.RunFailed
 	if capacity {
-		status, run.Attempt, err = recordRunCapacityDenial(ctx, tx, run.ID, workerID, logs, runErr.Error())
+		status, run.Attempt, err = recordRunCapacityDenial(ctx, tx, run.ID, workerID, StorableText(logs), StorableText(runErr.Error()))
 		if err != nil {
 			return err
 		}
@@ -1031,7 +1031,7 @@ func (s *Store) FailRun(ctx context.Context, run domain.Run, workerID, logs stri
 				finished_at = CASE WHEN $2 = 'failed' THEN now() END,
 				lease_owner = NULL, lease_expires_at = NULL
 			WHERE id = $1 AND status = 'running' AND lease_owner = $6`,
-			run.ID, status, logs, runErr.Error(), delay.String(), workerID)
+			run.ID, status, StorableText(logs), StorableText(runErr.Error()), delay.String(), workerID)
 		if err != nil {
 			return err
 		}
@@ -1091,7 +1091,7 @@ func (s *Store) ReleaseRun(ctx context.Context, run domain.Run, workerID, logs, 
 		UPDATE runs SET status = 'queued', logs = $3, error = $4, available_at = now(),
 			lease_owner = NULL, lease_expires_at = NULL
 		WHERE id = $1 AND status = 'running' AND lease_owner = $2`,
-		run.ID, workerID, logs, reason)
+		run.ID, workerID, StorableText(logs), StorableText(reason))
 	if err != nil {
 		return err
 	}
@@ -1898,9 +1898,19 @@ func deploymentLeaseOrCancellation(ctx context.Context, tx pgx.Tx, deploymentID 
 func truncateDiagnostic(value, label string) string {
 	const limit = 1 << 20
 	if len(value) <= limit {
-		return value
+		return StorableText(value)
 	}
-	return value[:limit] + "\n[" + label + " truncated]"
+	return StorableText(value[:limit]) + "\n[" + label + " truncated]"
+}
+
+// StorableText replaces what a PostgreSQL text column refuses: bytes that are
+// not UTF-8, which includes a letter cut in half by a length limit, and NUL.
+// Automations print whatever they like, and what they print must not decide
+// whether the outcome of a run or deployment can be recorded. Recorded logs
+// and errors have passed through it, so text compared with them must too.
+func StorableText(value string) string {
+	const replacement = "\uFFFD"
+	return strings.ReplaceAll(strings.ToValidUTF8(value, replacement), "\x00", replacement)
 }
 
 func (s *Store) DeploymentCancellationRequested(ctx context.Context, deploymentID, workerID string) (bool, error) {
@@ -2044,10 +2054,7 @@ func (s *Store) FailDeployment(ctx context.Context, deploymentID, workerID strin
 		return err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
-	message := deploymentErr.Error()
-	if len(message) > 1<<20 {
-		message = message[:1<<20] + "\n[error truncated]"
-	}
+	message := truncateDiagnostic(deploymentErr.Error(), "error")
 	var automationID, actor, packageDigest, contentHash string
 	err = tx.QueryRow(ctx, `
 		UPDATE deployments

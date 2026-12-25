@@ -55,8 +55,9 @@ func replayRun(arguments []string) error {
 	result, executionErr := runner.NewVerifyingExecutor(executor, attestor).Execute(ctx, run)
 	executionError := ""
 	if executionErr != nil {
-		executionError = executionErr.Error()
+		executionError = database.StorableText(executionErr.Error())
 	}
+	result.Logs = database.StorableText(result.Logs)
 	matched := executionErr != nil && ctx.Err() == nil && original.Error == executionError &&
 		runner.NormalizeRunLogPaths(original.Logs, original.ID, original.Attempt) ==
 			runner.NormalizeRunLogPaths(result.Logs, run.ID, run.Attempt)
