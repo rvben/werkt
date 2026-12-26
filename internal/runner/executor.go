@@ -49,7 +49,7 @@ func (e *verifyingExecutor) Execute(ctx context.Context, run domain.RunnableRun)
 	if e.next == nil || e.verifier == nil {
 		return Result{}, errors.New("artifact verification is not configured")
 	}
-	if reaper, ok := e.next.(AttemptReaper); ok && run.Attempt > 1 {
+	if reaper, ok := e.next.(AttemptReaper); ok && (run.Attempt > 1 || run.LostRunner) {
 		if err := reaper.ReapPriorAttempts(ctx, run); err != nil {
 			return Result{}, fmt.Errorf("remove earlier attempts: %w", err)
 		}

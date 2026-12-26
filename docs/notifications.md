@@ -33,6 +33,10 @@ can set `skipRecovery: true` in its run control when a successful run did not
 exercise the dependency. Runner capacity incidents cover all triggers of one automation and close on its next
 successful run. Recovery messages use normal priority.
 
+A run that waits for its runner has not failed and sends nothing. It counts as
+a failure when its wait ends without a runner, see
+[Husker attempt lifecycle](execution.md#husker-attempt-lifecycle).
+
 The notification links to the run and uses a fixed description of the failure
 category. Runtime errors and logs stay in the run's diagnostics.
 

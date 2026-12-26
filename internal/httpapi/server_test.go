@@ -472,6 +472,8 @@ func TestWorkspaceClientKeepsOperationalStateAuthoritative(t *testing.T) {
 	}
 	for _, marker := range []string{
 		"automation.latestRun",
+		"runner_unreachable: \"Waiting: runner unreachable\"",
+		"runner_capacity: \"Waiting: runner at capacity\"",
 		"workspaceController?.abort()",
 		"detailController?.abort()",
 		"diagnosisController?.abort()",

@@ -180,6 +180,9 @@ func failureCopy(reason, automation string, attempts int) (string, string) {
 	case "runner_capacity":
 		return "Runner capacity exhausted: " + automation,
 			"The runner could not start this automation. Check available host memory and active VM commitments."
+	case "runner_unreachable":
+		return "Runner unreachable: " + automation,
+			"Werkt could not reach the runner to start this automation. Check that the runner is up and the connection to it."
 	case "upstream_authentication":
 		return "Credential rejected: " + automation,
 			"The upstream service rejected the automation credential. Verify the configured secret and its access."
@@ -199,6 +202,8 @@ func recoveryTitle(reason, automation string) string {
 	switch reason {
 	case "runner_capacity":
 		return "Runner available: " + automation
+	case "runner_unreachable":
+		return "Runner reachable: " + automation
 	case "upstream_authentication":
 		return "Upstream access restored: " + automation
 	case "upstream_unavailable":

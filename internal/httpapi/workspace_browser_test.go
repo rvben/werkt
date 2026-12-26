@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -84,6 +85,8 @@ func TestWorkspaceBrowserKeyboardFocusAndResponsiveModality(t *testing.T) {
 		"runShortcutReviews",
 		"runTargetScoped",
 		"tableHeadersRetained",
+		"waitReasonListed",
+		"waitReasonExplained",
 	} {
 		if !results[contract] {
 			t.Errorf("browser contract %q failed: %#v", contract, results)
@@ -153,7 +156,7 @@ func TestWorkspaceBrowserFlowEdgeCases(t *testing.T) {
 			if err := json.Unmarshal([]byte(html.UnescapeString(string(match[1]))), &results); err != nil {
 				t.Fatal(err)
 			}
-			for _, key := range []string{"longOverview", "manySources", "portsAligned", "historicalSource", "missingEvidence", "longDiagnosis", "failureBeforeExecution", "manualDefinition", "stoppedSchedule"} {
+			for _, key := range []string{"longOverview", "manySources", "portsAligned", "historicalSource", "missingEvidence", "longDiagnosis", "failureBeforeExecution", "manualDefinition", "stoppedSchedule", "waitReasonFits"} {
 				if results[key] != true {
 					t.Errorf("%s failed: %#v", key, results)
 				}
@@ -161,6 +164,95 @@ func TestWorkspaceBrowserFlowEdgeCases(t *testing.T) {
 		})
 	}
 }
+
+// A run's wait ends while its details are open and hold the focus.
+func TestWorkspaceBrowserWaitNoticeEndsWithTheWait(t *testing.T) {
+	if os.Getenv("WERKT_BROWSER_TESTS") == "" {
+		t.Skip("set WERKT_BROWSER_TESTS=1 to run the headless workspace contract")
+	}
+	chrome := findChrome(t)
+	var waitOver atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/test-driver.js":
+			response.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+			_, _ = response.Write([]byte(workspaceWaitBrowserDriver))
+			return
+		case "/test-end-wait":
+			waitOver.Store(true)
+			return
+		case "/api/v1/runs/run_waiting":
+			if waitOver.Load() {
+				writeBrowserJSON(response, `{"id":"run_waiting","automationId":"test-automation","revisionId":"rev_test","eventId":"evt_waiting","status":"queued","attempt":1,"maxAttempts":2,"error":"automation failed","createdAt":"2026-08-23T18:41:00Z","startedAt":"2026-08-23T18:43:00Z"}`)
+				return
+			}
+		}
+		recorder := httptest.NewRecorder()
+		workspaceBrowserFixture(recorder, request)
+		body := recorder.Body.String()
+		if strings.HasPrefix(request.URL.Path, "/api/v1/automations") {
+			body = strings.ReplaceAll(body, `"latestRun":{"id":"run_test","status":"failed"`, `"latestRun":{"id":"run_waiting","status":"queued","waitReason":"runner_unreachable"`)
+		}
+		for key, values := range recorder.Header() {
+			response.Header()[key] = values
+		}
+		response.WriteHeader(recorder.Code)
+		_, _ = response.Write([]byte(body))
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	command := exec.CommandContext(ctx, chrome, "--headless=new", "--disable-background-networking", "--disable-default-apps", "--disable-extensions", "--disable-gpu", "--no-first-run", "--no-sandbox", "--user-data-dir="+t.TempDir(), "--virtual-time-budget=12000", "--window-size=1440,1000", "--dump-dom", server.URL+"/app/")
+	output, err := command.CombinedOutput()
+	match := regexp.MustCompile(`<pre id="browser-test-results">([^<]+)</pre>`).FindSubmatch(output)
+	if len(match) != 2 {
+		t.Fatalf("wait contract did not publish results: %v\n%s", err, output)
+	}
+	var results map[string]any
+	if err := json.Unmarshal([]byte(html.UnescapeString(string(match[1]))), &results); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"waitShown", "noticeEnds", "focusKept", "detailAgrees", "inventoryAgrees"} {
+		if results[key] != true {
+			t.Errorf("%s failed: %#v", key, results)
+		}
+	}
+}
+
+const workspaceWaitBrowserDriver = `
+(() => {
+  const waitFor = async test => {
+    const deadline = Date.now() + 5000;
+    while (!test() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
+    if (!test()) throw new Error("Timed out: " + test);
+  };
+  const waits = selector => document.querySelector(selector).textContent.includes("Waiting: runner unreachable");
+  window.addEventListener("load", async () => {
+    const results = {};
+    try {
+      await waitFor(() => document.querySelector("[data-automation]"));
+      document.querySelector("[data-automation]").click();
+      await waitFor(() => document.querySelector('#automation-panel-overview [data-run="run_waiting"]'));
+      results.waitShown = waits("#workspace-content") && waits("#inventory-list");
+      document.querySelector('#automation-panel-overview [data-run="run_waiting"]').click();
+      await waitFor(() => document.querySelector("#diagnosis-pane .inline-notice"));
+      const panel = document.querySelector("#diagnosis-panel-summary");
+      panel.focus();
+      await fetch("/test-end-wait");
+      await waitFor(() => document.querySelector("[data-run-status]").textContent === "Queued");
+      results.noticeEnds = !document.querySelector("#diagnosis-pane").textContent.includes("has not started");
+      results.focusKept = document.activeElement === panel;
+      document.querySelector("[data-close-diagnosis]").click();
+      document.querySelector('[data-automation-tab="flow"]').click();
+      document.querySelector('[data-automation-tab="overview"]').click();
+      results.detailAgrees = !waits("#workspace-content");
+      document.querySelector('[data-enabled-filter="all"]').click();
+      results.inventoryAgrees = !waits("#inventory-list");
+    } catch(error) { results.error=String(error); }
+    const pre=document.createElement('pre');pre.id='browser-test-results';pre.textContent=JSON.stringify(results);document.body.append(pre);
+  });
+})();
+`
 
 const edgeAutomationID = "recording-complete-with-a-very-long-unbroken-identifier-for-the-weekly-international-operations-reconciliation-and-summary"
 
@@ -291,7 +383,9 @@ func workspaceBrowserFixture(response http.ResponseWriter, request *http.Request
 			"triggers":[{"id":"recording-complete","type":"webhook","enabled":true,"config":{"provider":"zoom"}}],"revisions":[{"id":"rev_test","contentHash":"sha256:test","createdAt":"2026-08-23T18:42:00Z","active":true,"provenance":{"artifactDigest":"sha256:artifact"}}]
 		}`)
 	case "/api/v1/runs":
-		writeBrowserJSON(response, `[{"id":"run_test","automationId":"test-automation","revisionId":"rev_test","eventId":"evt_test","status":"failed","attempt":2,"maxAttempts":2,"createdAt":"2026-08-23T18:42:00Z","startedAt":"2026-08-23T18:42:00Z","finishedAt":"2026-08-23T18:42:01Z","error":"fixture failure","logs":"fixture log"}]`)
+		writeBrowserJSON(response, `[{"id":"run_test","automationId":"test-automation","revisionId":"rev_test","eventId":"evt_test","status":"failed","attempt":2,"maxAttempts":2,"createdAt":"2026-08-23T18:42:00Z","startedAt":"2026-08-23T18:42:00Z","finishedAt":"2026-08-23T18:42:01Z","error":"fixture failure","logs":"fixture log"},{"id":"run_waiting","automationId":"test-automation","revisionId":"rev_test","eventId":"evt_waiting","status":"queued","waitReason":"runner_unreachable","attempt":0,"maxAttempts":2,"createdAt":"2026-08-23T18:41:00Z","error":"connection refused"}]`)
+	case "/api/v1/runs/run_waiting":
+		writeBrowserJSON(response, `{"id":"run_waiting","automationId":"test-automation","revisionId":"rev_test","eventId":"evt_waiting","status":"queued","waitReason":"runner_unreachable","attempt":0,"maxAttempts":2,"createdAt":"2026-08-23T18:41:00Z","error":"connection refused"}`)
 	case "/api/v1/runs/run_test":
 		writeBrowserJSON(response, `{"id":"run_test","result":{"workflow":{"job":"sample","steps":{"encode":{"needs":["read"],"status":"failed","attempt":3,"error":"capacity","requires":["media"],"started":"2026-08-23T18:41:30Z","finished":"2026-08-23T18:41:35Z","history":[null,{"error":"TimeoutError","started":"2026-08-23T18:40:00Z","finished":"2026-08-23T18:40:30Z"}],"fleet":{"capabilities":["encode-video"],"os":"linux","arch":"x64","cpus":2,"memory_mib":1536,"disk_mib":4096}},"read":{"needs":[],"status":"done","execution":"Recording host"}}}},"automationId":"test-automation","revisionId":"rev_test","eventId":"evt_test","status":"failed","attempt":2,"maxAttempts":2,"createdAt":"2026-08-23T18:42:00Z","startedAt":"2026-08-23T18:42:00Z","finishedAt":"2026-08-23T18:42:01Z","error":"fixture failure","logs":"fixture log","event":{"id":"evt_test","occurredAt":"2026-08-23T18:41:59Z","receivedAt":"2026-08-23T18:42:00Z","trigger":{"automation":"test-automation","id":"recording-complete","type":"webhook"},"metadata":{"source":"webhook"}}}`)
 	case "/api/v1/approvals":
@@ -354,6 +448,13 @@ const workspaceBrowserDriver = `
     try {
       await waitFor(() => document.querySelector("[data-run]"));
       results.tableHeadersRetained = getComputedStyle(document.querySelector(".data-table thead")).display !== "none";
+      results.waitReasonListed = document.querySelector('[data-run="run_waiting"]').closest("tr").textContent.includes("Waiting: runner unreachable");
+      document.querySelector('[data-run="run_waiting"]').click();
+      await waitFor(() => document.querySelector("#diagnosis-pane .inline-notice"));
+      results.waitReasonExplained = document.querySelector("#diagnosis-pane").textContent.includes("Waiting: runner unreachable")
+        && document.querySelector("#diagnosis-pane .inline-notice").textContent.includes("connection refused");
+      document.querySelector("[data-close-diagnosis]").click();
+      await waitFor(() => !document.querySelector("#workspace-main").hasAttribute("inert"));
       document.querySelector("[data-run-logs]").click();
       await waitFor(() => document.querySelector("#diagnosis-pane").getAttribute("aria-modal") === "true");
       await waitFor(() => document.querySelector('[data-diagnosis-tab="logs"]')?.getAttribute("aria-selected") === "true");
@@ -581,6 +682,14 @@ const workspaceEdgeBrowserDriver = `
       const nextCell = document.querySelector('#automation-panel-overview td[data-label="Next"]');
       const nextFact = [...document.querySelectorAll('.fact')].find((fact) => fact.querySelector('dt').textContent === 'Next event').querySelector('dd');
       results.stoppedSchedule = nextCell.textContent === 'No upcoming run' && nextFact.textContent === 'No upcoming run';
+      document.querySelector('[data-view="runs"]').click();
+      await waitFor(() => document.querySelector('.runs-table [data-run="run_waiting"]'));
+      const waitBadge = document.querySelector('.runs-table [data-run="run_waiting"]').closest('tr').querySelector('.status-badge');
+      const waitCell = waitBadge.closest('td');
+      const waitRoom = waitCell.getBoundingClientRect().right - parseFloat(getComputedStyle(waitCell).paddingRight);
+      results.waitReasonFits = waitBadge.textContent === 'Waiting: runner unreachable'
+        && waitBadge.getBoundingClientRect().right <= waitRoom + 1
+        && Math.abs(parseFloat(getComputedStyle(waitBadge, '::before').width) - parseFloat(getComputedStyle(waitBadge, '::before').height)) < 0.5;
     } catch(error) { results.error=String(error);results.pathCount=document.querySelectorAll(".flow-wires path").length; }
     const pre=document.createElement('pre');pre.id='browser-test-results';pre.textContent=JSON.stringify(results);document.body.append(pre);
   });

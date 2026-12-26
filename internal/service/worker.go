@@ -89,6 +89,8 @@ func (w *Worker) runOnce(ctx context.Context) error {
 		message := "run failed"
 		if capacityDenied {
 			message = "runner denied capacity"
+		} else if errors.Is(executeErr, domain.ErrRunnerUnreachable) {
+			message = "runner unreachable"
 		}
 		slog.Warn(message, "run", run.ID, "automation", run.AutomationID, "error", executeErr)
 		return nil

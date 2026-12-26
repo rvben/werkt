@@ -158,9 +158,9 @@ Standard output and error are redacted against the exact secrets resolved for th
 ## Husker attempt lifecycle
 
 1. Werkt derives a collision-resistant VM name from the run ID and attempt.
-2. For a second or later attempt, it destroys the VM of every earlier attempt of the run, treating one already gone as destroyed. An earlier attempt whose worker lost its lease may still be executing, so if any of those VMs cannot be confirmed gone, this attempt fails before it creates anything.
+2. For a second or later attempt, it destroys the VM of every earlier attempt of the run, treating one already gone as destroyed. An earlier attempt whose worker lost its lease may still be executing, so if any of those VMs cannot be confirmed gone, this attempt ends before it creates anything. A run that waited because Husker could not be reached starts the same attempt again, so Werkt first destroys a VM that attempt left behind as well.
 3. It verifies the Ed25519 attestation and current artifact-tree digest before crossing the execution boundary.
-4. It verifies the prepared `runtime.tools` image digest (or resolves the pinned OCI escape hatch), then creates a VM from it with the requested resources, a manifest-derived network policy, `owner: werkt/<run-id>`, and a hard lifetime covering provisioning, execution, and cleanup grace. A create whose response is lost still counts as a VM to destroy; only a create Husker refused because the name was taken does not.
+4. It verifies the prepared `runtime.tools` image digest (or resolves the pinned OCI escape hatch), then creates a VM from it with the requested resources, a manifest-derived network policy, `owner: werkt/<run-id>`, and a hard lifetime covering provisioning, execution, and cleanup grace. A create whose response is lost still counts as a VM to destroy. A create Husker refused because the name was taken, or one that never got a connection, does not.
 5. It waits for the guest agent, uploads the compressed immutable artifact in bounded chunks, and extracts it into a fresh guest directory.
 6. It uploads the event, initializes the result, and invokes `runtime.command` without a shell.
 7. It collects bounded logs and the JSON result, then destroys the VM using a cleanup context independent of the run context.
@@ -169,6 +169,14 @@ Standard output and error are redacted against the exact secrets resolved for th
 Werkt retries a Husker request Husker rate-limited after the wait Husker announces, since the limit rejects a request before it is handled. A dropped connection or an unavailable gateway may hide a request Husker already acted on, so those are retried only for reads and deletes. Every retry stays inside the caller's deadline, and a request with no deadline of its own is bounded at five minutes.
 
 When Husker refuses to create an automation's VM to preserve host memory, Werkt puts the run back in its durable queue without spending an execution attempt. It retries after two minutes plus up to 30 seconds of jitter, with a final check due 30 minutes after the first refusal. If Husker still refuses at that check, Werkt marks the run failed, opens one capacity incident per automation, and queues one `run.failed` notification. It audits subsequent failures and sends a recovery notification after the automation next succeeds. Build requests keep their existing retry behavior.
+
+When Husker cannot be reached before the automation's command is sent, Werkt also puts the run back in the queue without spending an attempt. This covers a refused, dropped or unanswered connection while Werkt removes earlier VMs, prepares the image, creates the VM, or uploads files. Werkt checks again after 15 to 30 seconds. If a check 30 minutes or more after the first one still finds Husker unreachable, the run fails with the reason `runner_unreachable`. A scheduled run gives way sooner: it fails at the first such check after its schedule has queued another run, so a long outage leaves one waiting run per schedule. A check that does reach Husker lets the run go ahead, even when the next scheduled run is already queued.
+
+An attempt has 30 minutes to wait for capacity and, separately, 30 minutes to wait for a connection, each counted from the first time it had to. A later attempt gets its own time to wait for a connection.
+
+Once the automation's command may have reached Husker, a lost connection hides whether the automation ran. That attempt fails and uses the configured retry budget. The same holds for an error Husker itself returns, and for a step that runs out of its own time after Husker accepted the connection. A command that never got a connection was never sent, so that run waits.
+
+A waiting run keeps the status `queued`. The API reports `waitReason` as `runner_capacity` or `runner_unreachable`, and the workspace shows the reason in place of "Queued". The last error is available in the run's details.
 
 Automations that set `execution.dependencyExitCodes: true` can exit with code `75` when an upstream dependency is temporarily unavailable. Werkt retries this status using the configured retry budget. Exit with code `77` when an upstream credential is rejected. Werkt marks the run failed immediately because retrying the same credential cannot restore access. Other process exit codes use the usual retry policy.
 

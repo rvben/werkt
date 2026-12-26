@@ -76,6 +76,11 @@
   const draftingEnabled = window.WERKT_CONFIG?.draftingEnabled === true;
 
   const HISTORY_LIMIT = 100;
+  const runnerWaitLabels = {
+    runner_capacity: "Waiting: runner at capacity",
+    runner_unreachable: "Waiting: runner unreachable",
+  };
+  const runDetailTabs = ["summary", "journey", "logs", "output"];
   const views = new Set(["automations", "approvals", "runs", "deployments", "audit"]);
   const enabledFilters = new Set(["all", "enabled", "disabled", "failed"]);
   const runStatuses = new Set(["all", "queued", "running", "succeeded", "failed"]);
@@ -240,7 +245,7 @@
   function openDiagnosisRoute() {
     const route = readDiagnosisRoute();
     if (!route) return;
-    if (route.kind === "run") openRun(route.id, ["summary", "journey", "logs", "output"].includes(route.tab) ? route.tab : "summary", false);
+    if (route.kind === "run") openRun(route.id, runDetailTabs.includes(route.tab) ? route.tab : "summary", false);
     else if (route.kind === "deployment") openDeployment(route.id, false);
     else openAudit(route.id, false);
   }
@@ -589,7 +594,7 @@
     const when = relativeTime(run.createdAt);
     const suffix = paused ? " · Paused" : "";
     if (run.status === "failed") return {className: "is-failed", label: `Latest run failed · ${when}${suffix}`, htmlLabel: `Latest run failed · ${relativeTimeElement(run.createdAt)}${suffix}`, needsAttention: true};
-    if (run.status === "running" || run.status === "queued") return {className: "is-running", label: `${capitalize(run.status)} · ${when}${suffix}`, htmlLabel: `${capitalize(run.status)} · ${relativeTimeElement(run.createdAt)}${suffix}`, needsAttention: false};
+    if (run.status === "running" || run.status === "queued") return {className: "is-running", label: `${runStatusLabel(run)} · ${when}${suffix}`, htmlLabel: `${runStatusLabel(run)} · ${relativeTimeElement(run.createdAt)}${suffix}`, needsAttention: false};
     const successLabel = paused ? "Paused · latest run succeeded" : "Latest run succeeded";
     return {className: paused ? "is-paused" : "is-healthy", label: `${successLabel} · ${when}`, htmlLabel: `${successLabel} · ${relativeTimeElement(run.createdAt)}`, needsAttention: false};
   }
@@ -850,7 +855,7 @@
     const historical = Boolean(live && run && run.revisionId !== detail.activeRevisionId);
     const sourceModel = flowSources(triggers, observedTrigger, live ? runDetail?.event?.metadata || {} : {}, historical);
     const evidence = flowEvidence(detail, runRevision, sourceModel, live ? run : null, {historical, evidenceReady});
-    const runOptions = state.detailRuns.map((item) => `<option value="${escapeHTML(item.id)}"${item.id === run?.id ? " selected" : ""}>${escapeHTML(shortID(item.id, 26))} · ${escapeHTML(capitalize(item.status))} · ${escapeHTML(formatDate(item.createdAt))}</option>`).join("");
+    const runOptions = state.detailRuns.map((item) => `<option value="${escapeHTML(item.id)}"${item.id === run?.id ? " selected" : ""}>${escapeHTML(shortID(item.id, 26))} · ${escapeHTML(runStatusLabel(item))} · ${escapeHTML(formatDate(item.createdAt))}</option>`).join("");
     return `<section class="flow-view" aria-labelledby="flow-heading">
       <header class="flow-heading">
         <div><h3 id="flow-heading">Automation flow</h3><p>Follow an event into deployed code, then inspect what the run recorded.</p></div>
@@ -881,7 +886,7 @@
           <div class="flow-node-stack">
           <button class="flow-node flow-core${live ? ` status-${statusClass(run.status)}` : ""}" type="button" data-flow-evidence="revision" aria-pressed="${state.flowEvidence === "revision"}" aria-controls="flow-selection">
             <span class="flow-port flow-port-in" data-flow-port="in" aria-hidden="true"></span>
-            <span class="flow-core-top"><span class="flow-node-icon">${icon("code")}</span><span class="status-badge status-${live ? statusClass(run.status) : (detail.enabled ? "active" : "paused")}">${live ? escapeHTML(capitalize(run.status)) : (detail.enabled ? "Active" : "Paused")}</span></span>
+            <span class="flow-core-top"><span class="flow-node-icon">${icon("code")}</span><span class="status-badge status-${live ? statusClass(run.status) : (detail.enabled ? "active" : "paused")}">${live ? escapeHTML(runStatusLabel(run)) : (detail.enabled ? "Active" : "Paused")}</span></span>
             <strong>${historical ? "Deployed code" : `${escapeHTML(detail.manifest?.runtime?.language || "Executable")} automation`}</strong>
             <small class="mono">${escapeHTML(shortID(live ? run.revisionId : detail.activeRevisionId, 22))}</small>
             <span class="flow-core-footer">${historical ? "Historical manifest unavailable" : escapeHTML(executionProtection(detail.manifest?.execution || {}))}</span>
@@ -893,7 +898,7 @@
         <section class="flow-stage flow-evidence" aria-labelledby="flow-evidence-title">
           <div class="flow-stage-title"><h4 id="flow-evidence-title">Run evidence</h4><span>${live ? "Selected run" : "Captured at runtime"}</span></div>
           <div class="flow-node-stack">
-            ${renderFlowCard({key: "record", title: "Run record", subtitle: live ? `${capitalize(run.status)} · attempt ${run.attempt}/${run.maxAttempts}` : "Status and attempts", symbol: "runs", kind: "evidence", observed: live, port: "in"})}
+            ${renderFlowCard({key: "record", title: "Run record", subtitle: live ? `${runStatusLabel(run)} · attempt ${run.attempt}/${run.maxAttempts}` : "Status and attempts", symbol: "runs", kind: "evidence", observed: live, port: "in"})}
             ${renderFlowCard({key: "logs", title: "Execution logs", subtitle: live ? (!evidenceReady ? (evidenceError ? "Evidence unavailable" : "Loading evidence…") : (run?.logs ? "Output captured" : "No output recorded")) : "stdout and stderr", symbol: "code", kind: "evidence", observed: live && evidenceReady && Boolean(run?.logs), port: "in"})}
             ${renderFlowCard({key: "output", title: "Structured result", subtitle: live ? (!evidenceReady ? (evidenceError ? "Evidence unavailable" : "Loading evidence…") : (run?.result != null ? "JSON captured" : "No result recorded")) : "JSON when emitted", symbol: "package", kind: "evidence", observed: live && evidenceReady && run?.result != null, port: "in"})}
           </div>
@@ -907,7 +912,7 @@
         ${live && run && ["record", "logs", "output"].includes(state.flowEvidence) ? `<div class="flow-inspector-actions"><button type="button" class="button button-quiet" data-flow-focus="inspect-selected" data-run="${escapeHTML(run.id)}" data-run-initial-tab="${state.flowEvidence === "logs" ? "logs" : state.flowEvidence === "output" ? "output" : "summary"}">${icon(state.flowEvidence === "logs" ? "code" : "runs")}${state.flowEvidence === "logs" ? (evidenceReady && run.logs ? "Open captured logs" : "Inspect logs") : state.flowEvidence === "output" ? (evidenceReady && run.result != null ? "Open structured result" : "Inspect result") : "Inspect run"}</button></div>` : ""}
       </aside>
       </div>
-      ${live && run ? `<div class="flow-run-summary${run.status === "failed" ? " is-failed" : ""}"><span class="status-badge status-${statusClass(run.status)}">${escapeHTML(capitalize(run.status))}</span><span>${run.status === "failed" ? escapeHTML(run.error || "The run failed. Open diagnosis for recorded details.") : `Attempt ${escapeHTML(run.attempt)}/${escapeHTML(run.maxAttempts)} · ${escapeHTML(runDuration(run))}`}</span><button class="section-link" type="button" data-run="${escapeHTML(run.id)}">Inspect run</button></div>` : ""}
+      ${live && run ? `<div class="flow-run-summary${run.status === "failed" ? " is-failed" : ""}"><span class="status-badge status-${statusClass(run.status)}">${escapeHTML(runStatusLabel(run))}</span><span>${run.status === "failed" ? escapeHTML(run.error || "The run failed. Open diagnosis for recorded details.") : `Attempt ${escapeHTML(run.attempt)}/${escapeHTML(run.maxAttempts)} · ${escapeHTML(runDuration(run))}`}</span><button class="section-link" type="button" data-run="${escapeHTML(run.id)}">Inspect run</button></div>` : ""}
       ${live && run && !evidenceReady ? renderUnavailableLedger(run, evidenceError ? "unavailable" : "loading") : renderFlowLedger(detail, runRevision, triggers, live ? runDetail : null)}
       ${live && run && evidenceReady && !state.detailApprovalsError ? renderActorJourney(runDetail, state.detailApprovals, "automation-flow-journey") : ""}
       `}
@@ -1049,7 +1054,7 @@
       if (source?.recorded) return {title: source.id, description: source.systemSource ? "Recorded by Werkt’s management or continuation machinery, not declared as a manifest trigger." : "Recorded on the selected historical run. Its original trigger configuration is not retained in this view.", facts: [["Type", source.type], ["Configuration", "Unavailable for this run"], ["Evidence", "Recorded event source"]]};
       if (source) return {title: source.id, description: source.observed ? "This trigger is configured in the active manifest and recorded as the selected run’s source." : (run ? "Configured in the active manifest. The recorded event identifies its source separately." : "This trigger is configured to start runs of the active revision."), facts: [["Type", source.type], ["Configuration", triggerConfiguration(source.trigger)], ["State", detail.enabled && source.trigger.enabled ? "Enabled" : "Paused"]]};
     }
-    if (key === "record") return {title: "Run record", description: run ? "The durable execution record selected for this overlay." : "Werkt creates a durable run record for each accepted event.", facts: [["Run ID", run?.id || "Created at runtime"], ["Status", run ? capitalize(run.status) : "Recorded at runtime"], ["Attempt", run ? `${run.attempt}/${run.maxAttempts}` : "Bounded by the manifest"]]};
+    if (key === "record") return {title: "Run record", description: run ? "The durable execution record selected for this overlay." : "Werkt creates a durable run record for each accepted event.", facts: [["Run ID", run?.id || "Created at runtime"], ["Status", run ? runStatusLabel(run) : "Recorded at runtime"], ["Attempt", run ? `${run.attempt}/${run.maxAttempts}` : "Bounded by the manifest"]]};
     if (key === "logs") return {title: "Execution logs", description: !evidenceReady && run ? "Run detail is still loading or unavailable; absence is not inferred." : (run?.logs ? "The selected run produced captured stdout or stderr." : "Logs stay attached to the exact run and revision that produced them."), facts: [["Availability", !run ? "Captured at runtime" : !evidenceReady ? "Loading or unavailable" : (run.logs ? "Recorded" : "None recorded")], ["Run ID", run?.id || "Created at runtime"]]};
     if (key === "output") return {title: "Structured result", description: !evidenceReady && run ? "Run detail is still loading or unavailable; absence is not inferred." : (run?.result != null ? "The selected run returned a structured result." : "Code may return a JSON result; Werkt stores it on the exact run."), facts: [["Availability", !run ? "Captured at runtime" : !evidenceReady ? "Loading or unavailable" : (run.result != null ? "Recorded" : "None recorded")], ["Run ID", run?.id || "Created at runtime"]]};
     return {title: "Code revision", description: run ? "This run is pinned to the revision below. Its execution state and captured evidence remain attached to that run." : "Accepted events run this immutable package. Select an event source to inspect its configuration.", facts: [["Revision", run?.revisionId || detail.activeRevisionId], ["Content hash", revision?.contentHash || "Unavailable for this revision"], ["Runtime", historical ? "Historical manifest unavailable" : (detail.manifest?.runtime?.image || "Local process")]]};
@@ -1215,7 +1220,7 @@
 
   function renderRunsTable(runs, compact = false) {
     if (!runs.length) return `<div class="empty-state"><div class="empty-state-inner"><h2>No runs yet</h2><p>${compact ? "Trigger this automation" : "Trigger an automation"} or queue a manual diagnostic run to see execution history.</p></div></div>`;
-    return `<table class="data-table runs-table"><thead><tr><th class="status-column">Status</th>${compact ? "" : "<th>Automation</th>"}<th>Started</th><th class="hide-tablet">Attempt</th><th class="hide-tablet">Duration</th><th class="run-actions-column"><span class="sr-only">Run actions</span></th></tr></thead><tbody>${runs.map((run) => `<tr><td data-label="Status"><span class="status-badge status-${statusClass(run.status)}">${escapeHTML(capitalize(run.status))}</span></td>${compact ? "" : `<td data-label="Automation"><button class="table-button" type="button" data-automation="${escapeHTML(run.automationId)}">${escapeHTML(run.automationId)}</button></td>`}<td data-label="Started" class="tabular">${relativeTimeElement(run.startedAt || run.createdAt)}</td><td data-label="Attempt" class="hide-tablet">${escapeHTML(`${run.attempt}/${run.maxAttempts}`)}</td><td data-label="Duration" class="hide-tablet tabular">${escapeHTML(runDuration(run))}</td><td data-label="Actions" class="run-actions-column"><div class="row-actions"><button class="button button-quiet button-compact" type="button" data-run="${escapeHTML(run.id)}" aria-label="Inspect ${escapeHTML(run.automationId)} run from ${escapeHTML(formatDate(run.startedAt || run.createdAt))}">Inspect</button><button class="button button-quiet button-compact" type="button" data-run-logs="${escapeHTML(run.id)}" aria-label="View logs for ${escapeHTML(run.automationId)} run from ${escapeHTML(formatDate(run.startedAt || run.createdAt))}">Logs</button></div></td></tr>`).join("")}</tbody></table>`;
+    return `<table class="data-table runs-table"><thead><tr><th class="status-column">Status</th>${compact ? "" : "<th>Automation</th>"}<th>Started</th><th class="attempt-column hide-tablet">Attempt</th><th class="hide-tablet">Duration</th><th class="run-actions-column"><span class="sr-only">Run actions</span></th></tr></thead><tbody>${runs.map((run) => `<tr><td data-label="Status"><span class="status-badge status-${statusClass(run.status)}">${escapeHTML(runStatusLabel(run))}</span></td>${compact ? "" : `<td data-label="Automation"><button class="table-button" type="button" data-automation="${escapeHTML(run.automationId)}">${escapeHTML(run.automationId)}</button></td>`}<td data-label="Started" class="tabular">${relativeTimeElement(run.startedAt || run.createdAt)}</td><td data-label="Attempt" class="hide-tablet">${escapeHTML(`${run.attempt}/${run.maxAttempts}`)}</td><td data-label="Duration" class="hide-tablet tabular">${escapeHTML(runDuration(run))}</td><td data-label="Actions" class="run-actions-column"><div class="row-actions"><button class="button button-quiet button-compact" type="button" data-run="${escapeHTML(run.id)}" aria-label="Inspect ${escapeHTML(run.automationId)} run from ${escapeHTML(formatDate(run.startedAt || run.createdAt))}">Inspect</button><button class="button button-quiet button-compact" type="button" data-run-logs="${escapeHTML(run.id)}" aria-label="View logs for ${escapeHTML(run.automationId)} run from ${escapeHTML(formatDate(run.startedAt || run.createdAt))}">Logs</button></div></td></tr>`).join("")}</tbody></table>`;
   }
 
   function renderRevisions(revisions) {
@@ -1417,12 +1422,15 @@
     });
   }
 
+  function runDiagnosisBody(run) {
+    return `<div data-run-wait>${renderRunWait(run)}</div>${renderRunFailure(run)}${runDetailTabs.map((tab) => `<div id="diagnosis-panel-${tab}" role="tabpanel" aria-labelledby="diagnosis-tab-${tab}" tabindex="0" ${state.diagnosisTab === tab ? "" : "hidden"}>${state.diagnosisTab === tab ? diagnosisTabContent(run) : ""}</div>`).join("")}`;
+  }
+
   function renderDiagnosis(focusPanel = false) {
     const run = state.selectedRun;
     if (!run) return;
-    const tabs = ["summary", "journey", "logs", "output"];
     const activeTab = state.diagnosisTab;
-    diagnosisContent.innerHTML = `<div class="diagnosis-header"><div class="diagnosis-header-top"><h2 id="diagnosis-title">Run details</h2><button class="icon-button" type="button" data-close-diagnosis aria-label="Close run details">${icon("close")}</button></div><div class="diagnosis-run"><span class="status-badge status-${statusClass(run.status)}" data-run-status>${escapeHTML(capitalize(run.status))}</span><strong>${escapeHTML(run.automationId)}</strong></div><p class="diagnosis-meta"><span>${relativeTimeElement(run.startedAt || run.createdAt)}</span><span data-run-duration>${escapeHTML(runDuration(run))}</span><span>attempt <span data-run-attempt>${escapeHTML(`${run.attempt}/${run.maxAttempts}`)}</span></span></p><div class="diagnosis-tabs" role="tablist" aria-label="Run detail">${tabs.map((tab) => `<button id="diagnosis-tab-${tab}" class="tab-button" type="button" role="tab" data-diagnosis-tab="${tab}" aria-controls="diagnosis-panel-${tab}" aria-selected="${activeTab === tab}" tabindex="${activeTab === tab ? "0" : "-1"}">${capitalize(tab)}</button>`).join("")}</div></div><div class="diagnosis-body">${renderRunFailure(run)}${tabs.map((tab) => `<div id="diagnosis-panel-${tab}" role="tabpanel" aria-labelledby="diagnosis-tab-${tab}" tabindex="0" ${activeTab === tab ? "" : "hidden"}>${activeTab === tab ? diagnosisTabContent(run) : ""}</div>`).join("")}</div>`;
+    diagnosisContent.innerHTML = `<div class="diagnosis-header"><div class="diagnosis-header-top"><h2 id="diagnosis-title">Run details</h2><button class="icon-button" type="button" data-close-diagnosis aria-label="Close run details">${icon("close")}</button></div><div class="diagnosis-run"><span class="status-badge status-${statusClass(run.status)}" data-run-status>${escapeHTML(runStatusLabel(run))}</span><strong>${escapeHTML(run.automationId)}</strong></div><p class="diagnosis-meta"><span>${relativeTimeElement(run.startedAt || run.createdAt)}</span><span data-run-duration>${escapeHTML(runDuration(run))}</span><span>attempt <span data-run-attempt>${escapeHTML(`${run.attempt}/${run.maxAttempts}`)}</span></span></p><div class="diagnosis-tabs" role="tablist" aria-label="Run detail">${runDetailTabs.map((tab) => `<button id="diagnosis-tab-${tab}" class="tab-button" type="button" role="tab" data-diagnosis-tab="${tab}" aria-controls="diagnosis-panel-${tab}" aria-selected="${activeTab === tab}" tabindex="${activeTab === tab ? "0" : "-1"}">${capitalize(tab)}</button>`).join("")}</div></div><div class="diagnosis-body">${runDiagnosisBody(run)}</div>`;
     if (focusPanel) diagnosisContent.querySelector("[data-close-diagnosis]").focus();
   }
 
@@ -1440,11 +1448,14 @@
       return;
     }
     status.className = `status-badge status-${statusClass(run.status)}`;
-    status.textContent = capitalize(run.status);
+    status.textContent = runStatusLabel(run);
     diagnosisContent.querySelector("[data-run-duration]").textContent = runDuration(run);
     diagnosisContent.querySelector("[data-run-attempt]").textContent = `${run.attempt}/${run.maxAttempts}`;
     const body = diagnosisContent.querySelector(".diagnosis-body");
-    if (!body.contains(document.activeElement)) body.innerHTML = `${renderRunFailure(run)}${["summary", "journey", "logs", "output"].map((tab) => `<div id="diagnosis-panel-${tab}" role="tabpanel" aria-labelledby="diagnosis-tab-${tab}" tabindex="0" ${state.diagnosisTab === tab ? "" : "hidden"}>${state.diagnosisTab === tab ? diagnosisTabContent(run) : ""}</div>`).join("")}`;
+    // Rewriting the whole body would take the focus away from it. The wait has a
+    // place of its own, because its notice is wrong once the wait is over.
+    if (body.contains(document.activeElement)) body.querySelector("[data-run-wait]").innerHTML = renderRunWait(run);
+    else body.innerHTML = runDiagnosisBody(run);
   }
 
   function deploymentActions(deployment) {
@@ -1575,6 +1586,12 @@
     return `${renderStepProgress(run.result?.workflow)}<dl class="diagnosis-facts"><dt>Automation</dt><dd>${escapeHTML(run.automationId)}</dd><dt>Created</dt><dd class="tabular">${escapeHTML(formatDate(run.createdAt))}</dd><dt>Started</dt><dd class="tabular">${escapeHTML(formatDate(run.startedAt))}</dd><dt>Finished</dt><dd class="tabular">${escapeHTML(formatDate(run.finishedAt))}</dd><dt>Attempts</dt><dd>${escapeHTML(`${run.attempt} of ${run.maxAttempts}`)}</dd></dl><details class="technical-disclosure"><summary>Technical details</summary><dl class="technical-grid">${technicalFact("Run", run.id)}${technicalFact("Revision", run.revisionId)}${technicalFact("Event", run.eventId)}</dl></details>`;
   }
 
+  function renderRunWait(run) {
+    if (!waitsForRunner(run)) return "";
+    const detail = run.error ? ` ${run.error}` : "";
+    return `<div class="inline-notice" role="status"><span>This attempt has not started. Werkt tries again by itself, and waiting does not use up an attempt.${escapeHTML(detail)}</span></div>`;
+  }
+
   function renderRunFailure(run) {
     if (run.status !== "failed") return "";
     const error = run.error || "Werkt recorded a failed terminal state without an error message.";
@@ -1591,6 +1608,7 @@
       revisionId: run.revisionId,
       eventId: run.eventId,
       status: run.status,
+      waitReason: run.waitReason || null,
       attempt: run.attempt,
       maxAttempts: run.maxAttempts,
       createdAt: run.createdAt,
@@ -2119,6 +2137,24 @@
     return ["queued", "running", "succeeded", "failed", "cancelled"].includes(status) ? status : "queued";
   }
 
+  function waitsForRunner(run) {
+    return run.status === "queued" && Boolean(runnerWaitLabels[run.waitReason]);
+  }
+
+  function runStatusLabel(run) {
+    return waitsForRunner(run) ? runnerWaitLabels[run.waitReason] : capitalize(run.status);
+  }
+
+  // A run can be listed, opened and the latest of its automation at the same
+  // time, each with a copy of its own. The API leaves out a wait reason that no
+  // longer applies, so the old one is cleared before the fields are copied.
+  function refreshRunCopies(refreshed) {
+    const copies = [...state.runs, ...state.detailRuns, state.detail?.latestRun, ...state.automations.map((automation) => automation.latestRun)];
+    for (const copy of copies) {
+      if (copy?.id === refreshed.id) Object.assign(copy, {waitReason: undefined}, refreshed);
+    }
+  }
+
   function capitalize(value) {
     const text = String(value || "");
     return text ? text[0].toUpperCase() + text.slice(1) : "";
@@ -2548,7 +2584,7 @@
     const diagnosisTab = event.target.closest?.("[data-diagnosis-tab]");
     if (diagnosisTab && ["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) {
       event.preventDefault();
-      const tabs = ["summary", "journey", "logs", "output"];
+      const tabs = runDetailTabs;
       const current = tabs.indexOf(diagnosisTab.dataset.diagnosisTab);
       const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : (current + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
       selectDiagnosisTab(tabs[next]);
@@ -2619,10 +2655,7 @@
         const refreshed = await api(`/api/v1/runs/${encodeURIComponent(run.id)}`, {signal: runPollController.signal});
         if (request === runPollRequest && !diagnosisPane.hidden && !state.selectedDeployment && state.selectedRun?.id === run.id) {
           state.selectedRun = refreshed;
-          const summary = state.runs.find((item) => item.id === run.id);
-          if (summary) Object.assign(summary, refreshed);
-          const detailSummary = state.detailRuns.find((item) => item.id === run.id);
-          if (detailSummary) Object.assign(detailSummary, refreshed);
+          refreshRunCopies(refreshed);
           updateRunDiagnosis(refreshed);
           if (state.view === "runs") renderGlobalRuns();
         }
@@ -2649,8 +2682,7 @@
         if (request === flowPollRequest && state.automationTab === "flow" && state.flowLayer === "live" && state.flowRunID === runID) {
           const becameTerminal = !["succeeded", "failed"].includes(run.status) && ["succeeded", "failed"].includes(refreshed.status);
           state.flowRunDetails[runID] = refreshed;
-          const summary = state.detailRuns.find((item) => item.id === runID);
-          if (summary) Object.assign(summary, refreshed);
+          refreshRunCopies(refreshed);
           if (becameTerminal && state.detail) {
             try {
               const approvals = await api(`/api/v1/approvals?automation=${encodeURIComponent(state.detail.id)}&limit=${HISTORY_LIMIT}`, {page: true});

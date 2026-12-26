@@ -255,3 +255,134 @@ func TestResumeAndRollbackKeepTheOtherTriggersOfAStoppedSchedule(t *testing.T) {
 		t.Errorf("runs=%d, want 1 from the good schedule", runs)
 	}
 }
+
+// A scheduled run waits for an unreachable runner only until its schedule queues
+// another run. That one then takes its place, so an outage leaves one run waiting
+// instead of a backlog.
+func TestAnUnreachableRunnerLeavesOneRunPerScheduleWaiting(t *testing.T) {
+	const worker = "unreachable"
+	unreachable := fmt.Errorf("%w: connection refused", domain.ErrRunnerUnreachable)
+	start := func(t *testing.T) *scheduleFixture {
+		t.Helper()
+		f := newScheduleFixture(t)
+		f.deploy("steward", "a", "*/15 * * * *", "0 * * * *")
+		return f
+	}
+	fire := func(f *scheduleFixture, trigger string) (runID string) {
+		f.t.Helper()
+		f.exec(`UPDATE triggers SET next_fire_at = clock_timestamp() - interval '1 second' WHERE id = $1`, trigger)
+		f.tick(time.Now())
+		if err := f.store.pool.QueryRow(f.ctx, `SELECT r.id FROM runs r JOIN events e ON e.id = r.event_id
+			WHERE e.trigger_key = 'steward:' || $1 ORDER BY r.created_at DESC LIMIT 1`, trigger).Scan(&runID); err != nil {
+			f.t.Fatal(err)
+		}
+		return runID
+	}
+	// refuse lets a worker claim the run and find the runner unable to take it.
+	refuse := func(f *scheduleFixture, runID string, failure error) {
+		f.t.Helper()
+		f.exec(`UPDATE runs SET available_at = CASE WHEN id = $1 THEN now() ELSE now() + interval '1 hour' END WHERE status = 'queued'`, runID)
+		run, err := f.store.AcquireRun(f.ctx, worker, time.Minute)
+		if err != nil || run == nil || run.ID != runID {
+			f.t.Fatalf("acquire run=%#v err=%v, want %s", run, err, runID)
+		}
+		if err := f.store.FailRun(f.ctx, run.Run, worker, "", failure); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+	assertWaits := func(f *scheduleFixture, runID, reason, description string) {
+		f.t.Helper()
+		if f.count(`SELECT count(*) FROM runs WHERE id = $1 AND status = 'queued' AND attempt = 0 AND wait_reason = $2`, runID, reason) != 1 {
+			f.t.Fatalf("the run does not wait %s", description)
+		}
+	}
+	assertReplaced := func(f *scheduleFixture, runID string) {
+		f.t.Helper()
+		if f.count(`SELECT count(*) FROM runs WHERE id = $1 AND status = 'failed' AND attempt = 0 AND finished_at IS NOT NULL
+			AND wait_reason IS NULL AND error LIKE 'replaced by the next run of its schedule: %'`, runID) != 1 {
+			f.t.Fatal("the run did not give way to the next one")
+		}
+	}
+
+	t.Run("the next run takes its place", func(t *testing.T) {
+		f := start(t)
+		first := fire(f, "timer-0")
+		refuse(f, first, unreachable)
+		refuse(f, first, unreachable)
+		assertWaits(f, first, domain.WaitRunnerUnreachable, "while its schedule has not fired")
+		second := fire(f, "timer-0")
+		refuse(f, first, unreachable)
+		assertReplaced(f, first)
+		refuse(f, second, unreachable)
+		assertWaits(f, second, domain.WaitRunnerUnreachable, "in place of the first")
+	})
+
+	t.Run("a run of another trigger does not", func(t *testing.T) {
+		f := start(t)
+		first := fire(f, "timer-0")
+		refuse(f, first, unreachable)
+		fire(f, "timer-1")
+		refuse(f, first, unreachable)
+		assertWaits(f, first, domain.WaitRunnerUnreachable, "after another schedule fired")
+	})
+
+	// A schedule may be called "manual", the name under which a run started by
+	// hand is recorded.
+	t.Run("a run started by hand neither takes its place nor gives way", func(t *testing.T) {
+		f := start(t)
+		first := fire(f, "timer-0")
+		refuse(f, first, unreachable)
+		manual := fire(f, "timer-0")
+		f.exec(`UPDATE events SET envelope = jsonb_set(envelope, '{trigger,type}', '"manual"')
+			WHERE id = (SELECT event_id FROM runs WHERE id = $1)`, manual)
+		refuse(f, manual, unreachable)
+		refuse(f, first, unreachable)
+		assertWaits(f, first, domain.WaitRunnerUnreachable, "after a run was started by hand")
+		fire(f, "timer-0")
+		refuse(f, manual, unreachable)
+		assertWaits(f, manual, domain.WaitRunnerUnreachable, "after a schedule fired")
+		refuse(f, first, unreachable)
+		assertReplaced(f, first)
+	})
+
+	// An automation can take longer than its interval, and a webhook brings data
+	// of its own.
+	t.Run("a run queued before the wait does not", func(t *testing.T) {
+		f := start(t)
+		first := fire(f, "timer-0")
+		fire(f, "timer-0")
+		refuse(f, first, unreachable)
+		refuse(f, first, unreachable)
+		assertWaits(f, first, domain.WaitRunnerUnreachable, "although the next run came before the outage")
+	})
+	t.Run("a webhook run keeps its own event", func(t *testing.T) {
+		f := start(t)
+		first := fire(f, "timer-0")
+		f.exec(`UPDATE events SET envelope = jsonb_set(envelope, '{trigger,type}', '"webhook"')`)
+		refuse(f, first, unreachable)
+		second := fire(f, "timer-0")
+		f.exec(`UPDATE events SET envelope = jsonb_set(envelope, '{trigger,type}', '"webhook"')`)
+		refuse(f, first, unreachable)
+		assertWaits(f, first, domain.WaitRunnerUnreachable, "beside the run of another event")
+		refuse(f, second, unreachable)
+		assertWaits(f, second, domain.WaitRunnerUnreachable, "beside the run of another event")
+	})
+
+	// Waiting for capacity has always lasted 30 minutes, however often the
+	// schedule fires. A connection lost for a moment changes nothing about that.
+	t.Run("a wait for capacity is not cut short", func(t *testing.T) {
+		f := start(t)
+		first := fire(f, "timer-0")
+		refuse(f, first, domain.ErrRunnerCapacity)
+		fire(f, "timer-0")
+		refuse(f, first, domain.ErrRunnerCapacity)
+		assertWaits(f, first, domain.WaitRunnerCapacity, "for capacity after its schedule fired")
+		refuse(f, first, unreachable)
+		assertWaits(f, first, domain.WaitRunnerUnreachable, "for the connection it just lost")
+		fire(f, "timer-0")
+		refuse(f, first, domain.ErrRunnerCapacity)
+		assertWaits(f, first, domain.WaitRunnerCapacity, "for capacity once the connection is back")
+		refuse(f, first, unreachable)
+		assertReplaced(f, first)
+	})
+}

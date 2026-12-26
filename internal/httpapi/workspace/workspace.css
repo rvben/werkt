@@ -412,7 +412,7 @@ a { color: inherit; }
 .detail-tabs { display: flex; gap: var(--space-5); padding: 0 var(--space-6); border-bottom: 1px solid var(--line); background: var(--surface); }
 
 .status-badge { display: inline-flex; align-items: center; gap: 0.35rem; min-height: 1.5rem; padding: 0.16rem 0.48rem; border-radius: var(--radius-sm); font-size: 0.75rem; font-weight: 750; white-space: nowrap; }
-.status-badge::before { content: ""; width: 0.38rem; height: 0.38rem; border-radius: 50%; background: currentColor; }
+.status-badge::before { content: ""; flex: none; width: 0.38rem; height: 0.38rem; border-radius: 50%; background: currentColor; }
 .status-succeeded, .status-active, .status-approved { background: var(--success-bg); color: var(--success); }
 .status-failed, .status-rejected { background: var(--error-bg); color: var(--error); }
 .status-running { background: var(--info-bg); color: var(--info); }
@@ -529,6 +529,9 @@ a { color: inherit; }
 .data-table tbody tr:hover { background: var(--canvas); }
 .data-table .wide { width: 28%; }
 .data-table .status-column { width: 7rem; }
+.runs-table .status-column { width: 9.5rem; }
+.runs-table .attempt-column { width: 5rem; }
+.runs-table .status-badge { white-space: normal; }
 .data-table .action-column { width: 3rem; text-align: right; }
 .data-table .run-actions-column { width: 9.5rem; text-align: right; }
 .approvals-table .approval-title-column { width: 23%; }

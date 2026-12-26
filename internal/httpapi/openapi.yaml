@@ -990,6 +990,7 @@ components:
           properties:
             id: {type: string}
             status: {type: string, enum: [queued, running, succeeded, failed]}
+            waitReason: {$ref: "#/components/schemas/RunWaitReason"}
             createdAt: {type: string, format: date-time}
           required: [id, status, createdAt]
       required: [id, project, labels, enabled, activeRevisionId, updatedAt]
@@ -1037,6 +1038,10 @@ components:
                   createdAt: {type: string, format: date-time}
                 required: [id, contentHash, active, createdAt]
           required: [manifest, triggers, revisions]
+    RunWaitReason:
+      type: string
+      enum: [runner_capacity, runner_unreachable]
+      description: Present only on a queued run that waits for the runner. The attempt it waits for has not started, and the wait does not spend it.
     RunSummary:
       type: object
       properties:
@@ -1044,6 +1049,7 @@ components:
         automationId: {type: string}
         revisionId: {type: string}
         status: {type: string, enum: [queued, running, succeeded, failed]}
+        waitReason: {$ref: "#/components/schemas/RunWaitReason"}
         attempt: {type: integer}
         maxAttempts: {type: integer}
         createdAt: {type: string, format: date-time}

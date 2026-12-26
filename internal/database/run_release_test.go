@@ -65,7 +65,7 @@ func newRunFixture(t *testing.T, ctx context.Context, maxAttempts int) runFixtur
 	manifest := domain.Manifest{
 		APIVersion: "werkt.dev/v1", Kind: "Automation",
 		Metadata:  domain.Metadata{Name: "release-example", Project: "integration"},
-		Runtime:   domain.Runtime{Language: "go", Command: []string{"./automation"}},
+		Runtime:   domain.Runtime{Language: "go", Image: "alpine@sha256:" + strings.Repeat("e", 64), Command: []string{"./automation"}},
 		Execution: domain.Execution{Retries: maxAttempts - 1},
 	}
 	contentHash := strings.Repeat("c", 64)

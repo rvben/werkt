@@ -163,9 +163,10 @@ type AutomationSummary struct {
 }
 
 type RunSummary struct {
-	ID        string    `json:"id"`
-	Status    string    `json:"status"`
-	CreatedAt time.Time `json:"createdAt"`
+	ID         string    `json:"id"`
+	Status     string    `json:"status"`
+	WaitReason string    `json:"waitReason,omitempty"`
+	CreatedAt  time.Time `json:"createdAt"`
 }
 
 type AutomationFilter struct {
@@ -790,7 +791,7 @@ func (s *Store) AcquireRun(ctx context.Context, workerID string, leaseDuration t
 	}
 	err = tx.QueryRow(ctx, `
 		WITH candidate AS (
-			SELECT r.id, r.automation_id
+			SELECT r.id, r.automation_id, r.wait_reason IS NOT NULL AS waited
 			FROM runs r
 			WHERE (
 				(r.status = 'queued' AND r.available_at <= now())
@@ -814,6 +815,7 @@ func (s *Store) AcquireRun(ctx context.Context, workerID string, leaseDuration t
 			SET status = 'running', attempt = attempt + 1, lease_owner = $1,
 				lease_expires_at = now() + $2::interval,
 				started_at = COALESCE(started_at, now()), error = '',
+				unreachable_deadline = CASE WHEN candidate.waited THEN r.unreachable_deadline END,
 				replay_state = CASE WHEN r.automation_id = $3 THEN COALESCE(snapshot.value, '{}'::jsonb) END,
 				replay_state_version = CASE WHEN r.automation_id = $3 THEN COALESCE(snapshot.version, 0) END
 			FROM candidate
@@ -823,14 +825,14 @@ func (s *Store) AcquireRun(ctx context.Context, workerID string, leaseDuration t
 		)
 		SELECT c.id, c.automation_id, c.revision_id, c.event_id, c.status,
 			c.attempt, c.max_attempts, c.created_at, c.started_at, c.finished_at,
-			c.error, c.result, rev.artifact_path, rev.provenance, rev.manifest, e.envelope,
+			c.error, c.result, c.unreachable_deadline IS NOT NULL, rev.artifact_path, rev.provenance, rev.manifest, e.envelope,
 			COALESCE(c.assigned_state, '{}'::jsonb), COALESCE(c.assigned_state_version, 0)
 		FROM claimed c
 		JOIN revisions rev ON rev.id = c.revision_id
 		JOIN events e ON e.id = c.event_id`, workerID, leaseDuration.String(), ReplayAutomationID).Scan(
 		&run.ID, &run.AutomationID, &run.RevisionID, &run.EventID, &run.Status,
 		&run.Attempt, &run.MaxAttempts, &run.CreatedAt, &run.StartedAt, &run.FinishedAt,
-		&run.Error, &run.Result, &run.ArtifactPath, &provenanceJSON, &manifestJSON, &eventJSON,
+		&run.Error, &run.Result, &run.LostRunner, &run.ArtifactPath, &provenanceJSON, &manifestJSON, &eventJSON,
 		&stateJSON, &run.StateVersion)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
@@ -1009,7 +1011,7 @@ func (s *Store) CompleteRun(ctx context.Context, run domain.RunnableRun, workerI
 		if err := insertAuditEvent(ctx, tx, "run.capacity_recovered", run.AutomationID, "run:"+run.ID, map[string]any{"runId": run.ID}); err != nil {
 			return err
 		}
-		if err := enqueueRecovery(ctx, tx, run.Run, "runner_capacity", 0); err != nil {
+		if err := enqueueRecovery(ctx, tx, run.Run, domain.WaitRunnerCapacity, 0); err != nil {
 			return err
 		}
 	}
@@ -1058,15 +1060,15 @@ func validStateObject(value json.RawMessage) bool {
 }
 
 func (s *Store) FailRun(ctx context.Context, run domain.Run, workerID, logs string, runErr error) error {
-	capacity := errors.Is(runErr, domain.ErrRunnerCapacity)
+	wait, waits := runnerWaitFor(runErr)
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 	status := domain.RunFailed
-	if capacity {
-		status, run.Attempt, err = recordRunCapacityDenial(ctx, tx, run.ID, workerID, StorableText(logs), StorableText(runErr.Error()))
+	if waits {
+		status, run.Attempt, err = waitForRunner(ctx, tx, run.ID, workerID, StorableText(logs), StorableText(runErr.Error()), wait)
 		if err != nil {
 			return err
 		}
@@ -1094,8 +1096,8 @@ func (s *Store) FailRun(ctx context.Context, run domain.Run, workerID, logs stri
 			"runId": run.ID, "attempts": run.Attempt,
 		}
 		notify := true
-		if capacity {
-			details["reason"] = "runner_capacity"
+		if wait.reason == domain.WaitRunnerCapacity {
+			details["reason"] = wait.reason
 			if err := lockRunCapacityIncident(ctx, tx, run.AutomationID); err != nil {
 				return err
 			}
@@ -1159,10 +1161,11 @@ func (s *Store) ListAutomations(ctx context.Context, filter AutomationFilter) ([
 	rows, err := s.pool.Query(ctx, `
 		SELECT a.id, a.project, a.folder, a.description, a.labels, a.enabled,
 			COALESCE(a.active_revision_id, ''), a.updated_at,
-			COALESCE(latest_run.id, ''), COALESCE(latest_run.status, ''), latest_run.created_at
+			COALESCE(latest_run.id, ''), COALESCE(latest_run.status, ''),
+			COALESCE(latest_run.wait_reason, ''), latest_run.created_at
 		FROM automations a
 		LEFT JOIN LATERAL (
-			SELECT id, status, created_at
+			SELECT id, status, wait_reason, created_at
 			FROM runs
 			WHERE automation_id = a.id
 			ORDER BY created_at DESC, id DESC
@@ -1183,18 +1186,18 @@ func (s *Store) ListAutomations(ctx context.Context, filter AutomationFilter) ([
 	for rows.Next() {
 		var item AutomationSummary
 		var labelsJSON []byte
-		var latestRunID, latestRunStatus string
+		var latestRunID, latestRunStatus, latestRunWaitReason string
 		var latestRunCreatedAt *time.Time
 		if err := rows.Scan(&item.ID, &item.Project, &item.Folder, &item.Description,
 			&labelsJSON, &item.Enabled, &item.ActiveRevisionID, &item.UpdatedAt,
-			&latestRunID, &latestRunStatus, &latestRunCreatedAt); err != nil {
+			&latestRunID, &latestRunStatus, &latestRunWaitReason, &latestRunCreatedAt); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal(labelsJSON, &item.Labels); err != nil {
 			return nil, err
 		}
 		if latestRunCreatedAt != nil {
-			item.LatestRun = &RunSummary{ID: latestRunID, Status: latestRunStatus, CreatedAt: *latestRunCreatedAt}
+			item.LatestRun = &RunSummary{ID: latestRunID, Status: latestRunStatus, WaitReason: latestRunWaitReason, CreatedAt: *latestRunCreatedAt}
 		}
 		values = append(values, item)
 	}
@@ -1204,16 +1207,17 @@ func (s *Store) ListAutomations(ctx context.Context, filter AutomationFilter) ([
 func (s *Store) GetAutomation(ctx context.Context, automationID string) (AutomationDetail, error) {
 	var value AutomationDetail
 	var labelsJSON, manifestJSON []byte
-	var latestRunID, latestRunStatus string
+	var latestRunID, latestRunStatus, latestRunWaitReason string
 	var latestRunCreatedAt *time.Time
 	err := s.pool.QueryRow(ctx, `
 		SELECT a.id, a.project, a.folder, a.description, a.labels, a.enabled,
 			a.active_revision_id, a.updated_at, r.manifest,
-			COALESCE(latest_run.id, ''), COALESCE(latest_run.status, ''), latest_run.created_at
+			COALESCE(latest_run.id, ''), COALESCE(latest_run.status, ''),
+			COALESCE(latest_run.wait_reason, ''), latest_run.created_at
 		FROM automations a
 		JOIN revisions r ON r.id = a.active_revision_id
 		LEFT JOIN LATERAL (
-			SELECT id, status, created_at
+			SELECT id, status, wait_reason, created_at
 			FROM runs
 			WHERE automation_id = a.id
 			ORDER BY created_at DESC, id DESC
@@ -1222,7 +1226,7 @@ func (s *Store) GetAutomation(ctx context.Context, automationID string) (Automat
 		WHERE a.id = $1`, automationID).Scan(
 		&value.ID, &value.Project, &value.Folder, &value.Description, &labelsJSON,
 		&value.Enabled, &value.ActiveRevisionID, &value.UpdatedAt, &manifestJSON,
-		&latestRunID, &latestRunStatus, &latestRunCreatedAt)
+		&latestRunID, &latestRunStatus, &latestRunWaitReason, &latestRunCreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return AutomationDetail{}, ErrAutomationNotFound
 	}
@@ -1236,7 +1240,7 @@ func (s *Store) GetAutomation(ctx context.Context, automationID string) (Automat
 		return AutomationDetail{}, err
 	}
 	if latestRunCreatedAt != nil {
-		value.LatestRun = &RunSummary{ID: latestRunID, Status: latestRunStatus, CreatedAt: *latestRunCreatedAt}
+		value.LatestRun = &RunSummary{ID: latestRunID, Status: latestRunStatus, WaitReason: latestRunWaitReason, CreatedAt: *latestRunCreatedAt}
 	}
 
 	triggerRows, err := s.pool.Query(ctx, `
@@ -2214,7 +2218,7 @@ func (s *Store) ListRunsFiltered(ctx context.Context, automationID, status strin
 		limit = 100
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, automation_id, revision_id, event_id, status, attempt, max_attempts,
+		SELECT id, automation_id, revision_id, event_id, status, COALESCE(wait_reason, ''), attempt, max_attempts,
 			created_at, started_at, finished_at, logs, error, result
 		FROM runs
 		WHERE ($1 = '' OR automation_id = $1) AND ($2 = '' OR status = $2)
@@ -2227,7 +2231,7 @@ func (s *Store) ListRunsFiltered(ctx context.Context, automationID, status strin
 	for rows.Next() {
 		var item domain.Run
 		if err := rows.Scan(&item.ID, &item.AutomationID, &item.RevisionID, &item.EventID,
-			&item.Status, &item.Attempt, &item.MaxAttempts, &item.CreatedAt, &item.StartedAt,
+			&item.Status, &item.WaitReason, &item.Attempt, &item.MaxAttempts, &item.CreatedAt, &item.StartedAt,
 			&item.FinishedAt, &item.Logs, &item.Error, &item.Result); err != nil {
 			return nil, err
 		}
@@ -2241,7 +2245,7 @@ func (s *Store) ListRunSummariesPage(ctx context.Context, automationID, status s
 		limit = 101
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, automation_id, revision_id, status, attempt, max_attempts,
+		SELECT id, automation_id, revision_id, status, COALESCE(wait_reason, ''), attempt, max_attempts,
 			created_at, started_at, finished_at
 		FROM runs
 		WHERE ($1 = '' OR automation_id = $1) AND ($2 = '' OR status = $2)
@@ -2254,7 +2258,7 @@ func (s *Store) ListRunSummariesPage(ctx context.Context, automationID, status s
 	values := make([]domain.RunSummary, 0)
 	for rows.Next() {
 		var item domain.RunSummary
-		if err := rows.Scan(&item.ID, &item.AutomationID, &item.RevisionID, &item.Status,
+		if err := rows.Scan(&item.ID, &item.AutomationID, &item.RevisionID, &item.Status, &item.WaitReason,
 			&item.Attempt, &item.MaxAttempts, &item.CreatedAt, &item.StartedAt, &item.FinishedAt); err != nil {
 			return nil, err
 		}
@@ -2267,10 +2271,10 @@ func (s *Store) GetRun(ctx context.Context, runID string) (domain.Run, error) {
 	var item domain.Run
 	var eventJSON []byte
 	err := s.pool.QueryRow(ctx, `
-		SELECT r.id, r.automation_id, r.revision_id, r.event_id, r.status, r.attempt, r.max_attempts,
-			r.created_at, r.started_at, r.finished_at, r.logs, r.error, r.result, e.envelope
+		SELECT r.id, r.automation_id, r.revision_id, r.event_id, r.status, COALESCE(r.wait_reason, ''),
+			r.attempt, r.max_attempts, r.created_at, r.started_at, r.finished_at, r.logs, r.error, r.result, e.envelope
 		FROM runs r JOIN events e ON e.id = r.event_id WHERE r.id = $1`, runID).Scan(
-		&item.ID, &item.AutomationID, &item.RevisionID, &item.EventID, &item.Status,
+		&item.ID, &item.AutomationID, &item.RevisionID, &item.EventID, &item.Status, &item.WaitReason,
 		&item.Attempt, &item.MaxAttempts, &item.CreatedAt, &item.StartedAt,
 		&item.FinishedAt, &item.Logs, &item.Error, &item.Result, &eventJSON)
 	if errors.Is(err, pgx.ErrNoRows) {

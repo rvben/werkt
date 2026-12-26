@@ -15,12 +15,14 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rvben/werkt/internal/domain"
@@ -223,16 +225,19 @@ func (r *HuskerRunner) Execute(parent context.Context, run domain.RunnableRun) (
 	runtimeTimeout := run.Manifest.Execution.TimeoutDuration()
 	lifetime := r.provisionTimeout + runtimeTimeout + r.cleanupTimeout + guestCommandGrace
 
+	// Until the automation's own command is sent, nothing the run does has an
+	// effect outside its VM, so it can wait for an unreachable husker and start
+	// over without spending the attempt.
 	provisionContext, cancelProvision := context.WithTimeout(parent, r.provisionTimeout)
 	defer cancelProvision()
 	if toolEnvironment != nil {
 		if err := r.verifyToolImage(provisionContext, toolEnvironment); err != nil {
-			return Result{}, err
+			return Result{}, deferUnreachable(provisionContext, err)
 		}
 	} else {
 		rootFS, err = r.ensureOCIImage(provisionContext, rootFS)
 		if err != nil {
-			return Result{}, fmt.Errorf("prepare husker runtime image: %w", err)
+			return Result{}, deferUnreachable(provisionContext, fmt.Errorf("prepare husker runtime image: %w", err))
 		}
 	}
 	network := runtimeNetwork(run.Manifest.Runtime)
@@ -241,37 +246,37 @@ func (r *HuskerRunner) Execute(parent context.Context, run domain.RunnableRun) (
 		defer r.cleanupVM(vmName) //nolint:errcheck // cleanupVM logs its own failure; husker's expiry is the backstop
 	}
 	if err != nil {
-		return Result{}, fmt.Errorf("create husker VM: %w", err)
+		return Result{}, deferUnreachable(provisionContext, fmt.Errorf("create husker VM: %w", err))
 	}
 
 	if err := r.waitReady(provisionContext, vmName); err != nil {
-		return Result{}, fmt.Errorf("wait for husker VM: %w", err)
+		return Result{}, deferUnreachable(provisionContext, fmt.Errorf("wait for husker VM: %w", err))
 	}
 	if err := r.uploadFile(provisionContext, vmName, archivePath, artifact, 0o600); err != nil {
-		return Result{}, fmt.Errorf("upload automation artifact: %w", err)
+		return Result{}, deferUnreachable(provisionContext, fmt.Errorf("upload automation artifact: %w", err))
 	}
 	if _, err := r.exec(provisionContext, vmName, execRequest{
 		Command: "/bin/mkdir",
 		Args:    []string{"-p", workspacePath},
 		Timeout: 30,
 	}); err != nil {
-		return Result{}, fmt.Errorf("prepare guest workspace: %w", err)
+		return Result{}, deferUnreachable(provisionContext, fmt.Errorf("prepare guest workspace: %w", err))
 	}
 	if _, err := r.exec(provisionContext, vmName, execRequest{
 		Command: "/bin/tar",
 		Args:    []string{"-xzf", archivePath, "-C", workspacePath},
 		Timeout: 30,
 	}); err != nil {
-		return Result{}, fmt.Errorf("extract automation artifact: %w", err)
+		return Result{}, deferUnreachable(provisionContext, fmt.Errorf("extract automation artifact: %w", err))
 	}
 	if err := r.uploadFile(provisionContext, vmName, eventPath, eventJSON, 0o600); err != nil {
-		return Result{}, fmt.Errorf("upload event: %w", err)
+		return Result{}, deferUnreachable(provisionContext, fmt.Errorf("upload event: %w", err))
 	}
 	if err := r.uploadFile(provisionContext, vmName, resultPath, []byte("{}"), 0o600); err != nil {
-		return Result{}, fmt.Errorf("initialize result: %w", err)
+		return Result{}, deferUnreachable(provisionContext, fmt.Errorf("initialize result: %w", err))
 	}
 	if err := r.uploadFile(provisionContext, vmName, controlPath, []byte("{}"), 0o600); err != nil {
-		return Result{}, fmt.Errorf("initialize run control: %w", err)
+		return Result{}, deferUnreachable(provisionContext, fmt.Errorf("initialize run control: %w", err))
 	}
 	if run.Manifest.Execution.State.Enabled {
 		statePath = guestRoot + "/state.json"
@@ -283,7 +288,7 @@ func (r *HuskerRunner) Execute(parent context.Context, run domain.RunnableRun) (
 			return Result{}, fmt.Errorf("initialize automation state: %w", err)
 		}
 		if err := r.uploadFile(provisionContext, vmName, statePath, state, 0o600); err != nil {
-			return Result{}, fmt.Errorf("upload automation state: %w", err)
+			return Result{}, deferUnreachable(provisionContext, fmt.Errorf("upload automation state: %w", err))
 		}
 	}
 	cancelProvision()
@@ -308,7 +313,13 @@ func (r *HuskerRunner) Execute(parent context.Context, run domain.RunnableRun) (
 	})
 	logs := formatLogs(redactor.Redact(response.Stdout), redactor.Redact(response.Stderr))
 	if executeErr != nil {
+		// A command that never left this host is the last one that can wait. Any
+		// other lost response may hide an automation that ran.
+		unsent := neverSent(executeErr)
 		executeErr = redactor.Error(executeErr)
+		if unsent && !errors.Is(executionContext.Err(), context.Canceled) {
+			return Result{}, fmt.Errorf("%w: start automation in husker VM: %w", domain.ErrRunnerUnreachable, executeErr)
+		}
 		if executionContext.Err() != nil {
 			return Result{Logs: logs}, attemptEnded(executionContext, runtimeTimeout)
 		}
@@ -482,9 +493,10 @@ func huskerMemoryRefusal(err error) bool {
 // mayOwnVM reports whether a VM may exist under the name a create request
 // asked for. A create that failed after reaching husker, or whose response was
 // lost, can still have made the VM. A capacity refusal happens before VM
-// creation, and an already taken name belongs to another request.
+// creation, a request that found no connection never reached husker, and an
+// already taken name belongs to another request.
 func mayOwnVM(createErr error) bool {
-	if huskerMemoryRefusal(createErr) {
+	if huskerMemoryRefusal(createErr) || neverSent(createErr) {
 		return false
 	}
 	var apiErr *huskerAPIError
@@ -631,16 +643,22 @@ func (r *HuskerRunner) deleteVM(ctx context.Context, name string) (bool, error) 
 // ReapPriorAttempts removes the VMs of every earlier attempt of a run. An
 // attempt whose worker stopped without cleaning up, or lost its lease while
 // still executing, leaves its VM behind, and a live one would go on running
-// the automation beside this attempt. The attempt proceeds only once every
+// the automation beside this attempt. A run that lost the runner starts the
+// same attempt again under the same VM name, so a VM husker made before it
+// became unreachable is removed too. The attempt proceeds only once every
 // earlier VM is confirmed gone.
 func (r *HuskerRunner) ReapPriorAttempts(parent context.Context, run domain.RunnableRun) error {
 	ctx, cancel := context.WithTimeout(parent, r.cleanupTimeout)
 	defer cancel()
-	for attempt := 1; attempt < run.Attempt; attempt++ {
+	last := run.Attempt - 1
+	if run.LostRunner {
+		last = run.Attempt
+	}
+	for attempt := 1; attempt <= last; attempt++ {
 		name := attemptVMName(run.ID, attempt)
 		removed, err := r.deleteVM(ctx, name)
 		if err != nil {
-			return fmt.Errorf("remove VM %s left by attempt %d: %w", name, attempt, err)
+			return deferUnreachable(ctx, fmt.Errorf("remove VM %s left by attempt %d: %w", name, attempt, err))
 		}
 		if removed {
 			slog.Warn("removed husker VM left by an earlier attempt", "run", run.ID, "attempt", run.Attempt, "vm", name, "vm_attempt", attempt)
@@ -733,10 +751,18 @@ func (r *HuskerRunner) retryDelay(ctx context.Context, method string, attempt in
 }
 
 func (r *HuskerRunner) sendJSON(ctx context.Context, method, path string, encoded []byte, expectedStatus int, responseBody any) error {
+	// A caller that has no time left did not try to reach husker.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var body io.Reader
 	if encoded != nil {
 		body = bytes.NewReader(encoded)
 	}
+	var connected atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+	})
 	request, err := http.NewRequestWithContext(ctx, method, r.baseURL+path, body)
 	if err != nil {
 		return err
@@ -749,7 +775,7 @@ func (r *HuskerRunner) sendJSON(ctx context.Context, method, path string, encode
 	}
 	response, err := r.client.Do(request)
 	if err != nil {
-		return &huskerTransportError{err: err}
+		return &huskerTransportError{err: err, connected: connected.Load()}
 	}
 	defer response.Body.Close() //nolint:errcheck // closing a read-only response body cannot change the result
 	if response.StatusCode != expectedStatus {
@@ -995,8 +1021,33 @@ func (e *huskerAPIError) Error() string {
 // whether husker acted on it is unknown.
 type huskerTransportError struct {
 	err error
+	// connected is false when the request never had a connection to travel on.
+	connected bool
 }
 
 func (e *huskerTransportError) Error() string { return e.err.Error() }
 
 func (e *huskerTransportError) Unwrap() error { return e.err }
+
+// neverSent reports whether a request failed while connecting, before husker
+// could receive any part of it.
+func neverSent(err error) bool {
+	var transportErr *huskerTransportError
+	return errors.As(err, &transportErr) && !transportErr.connected
+}
+
+// deferUnreachable marks an error as domain.ErrRunnerUnreachable when husker
+// gave no HTTP response, so the run waits for husker instead of spending its
+// attempt. It is only for steps that finish before the automation's command is
+// sent. A step that was cancelled keeps its error, and so does one that ran out
+// of time on a request husker may have received.
+func deferUnreachable(ctx context.Context, err error) error {
+	var transportErr *huskerTransportError
+	if !errors.As(err, &transportErr) || errors.Is(ctx.Err(), context.Canceled) {
+		return err
+	}
+	if ctx.Err() != nil && !neverSent(err) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", domain.ErrRunnerUnreachable, err)
+}

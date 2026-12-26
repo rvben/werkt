@@ -8,6 +8,7 @@ import (
 
 var (
 	ErrRunnerCapacity         = errors.New("runner capacity unavailable")
+	ErrRunnerUnreachable      = errors.New("runner unreachable")
 	ErrUpstreamAuthentication = errors.New("upstream authentication rejected")
 	ErrUpstreamUnavailable    = errors.New("upstream temporarily unavailable")
 	ErrRunTimeout             = errors.New("automation execution timed out")
@@ -18,6 +19,11 @@ const (
 	RunRunning   = "running"
 	RunSucceeded = "succeeded"
 	RunFailed    = "failed"
+
+	// A queued run carries one of these while it waits for the runner instead
+	// of for a worker.
+	WaitRunnerCapacity    = "runner_capacity"
+	WaitRunnerUnreachable = "runner_unreachable"
 
 	DeploymentQueued     = "queued"
 	DeploymentValidating = "validating"
@@ -222,6 +228,7 @@ type Run struct {
 	RevisionID   string          `json:"revisionId"`
 	EventID      string          `json:"eventId"`
 	Status       string          `json:"status"`
+	WaitReason   string          `json:"waitReason,omitempty"`
 	Attempt      int             `json:"attempt"`
 	MaxAttempts  int             `json:"maxAttempts"`
 	CreatedAt    time.Time       `json:"createdAt"`
@@ -325,6 +332,7 @@ type RunSummary struct {
 	AutomationID string     `json:"automationId"`
 	RevisionID   string     `json:"revisionId"`
 	Status       string     `json:"status"`
+	WaitReason   string     `json:"waitReason,omitempty"`
 	Attempt      int        `json:"attempt"`
 	MaxAttempts  int        `json:"maxAttempts"`
 	CreatedAt    time.Time  `json:"createdAt"`
@@ -334,6 +342,10 @@ type RunSummary struct {
 
 type RunnableRun struct {
 	Run
+	// LostRunner reports that this attempt was handed out before and could not
+	// reach the runner before its automation started. The runner may still hold
+	// what it had prepared for it.
+	LostRunner   bool
 	ArtifactPath string
 	Provenance   ArtifactProvenance
 	Manifest     Manifest

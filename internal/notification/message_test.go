@@ -99,6 +99,7 @@ func TestRunIncidentCopyAndDiagnosticLink(t *testing.T) {
 		reason, failure, recovery string
 	}{
 		{"runner_capacity", "Runner capacity exhausted", "Runner available"},
+		{"runner_unreachable", "Runner unreachable", "Runner reachable"},
 		{"upstream_authentication", "Credential rejected", "Upstream access restored"},
 		{"upstream_unavailable", "Dependency unavailable", "Dependency responding"},
 		{"run_timeout", "Run exceeded time limit", "Runs within time limit"},

@@ -10,6 +10,8 @@ import (
 
 func runFailureReason(err error) string {
 	switch {
+	case errors.Is(err, domain.ErrRunnerUnreachable):
+		return domain.WaitRunnerUnreachable
 	case errors.Is(err, domain.ErrUpstreamAuthentication):
 		return "upstream_authentication"
 	case errors.Is(err, domain.ErrUpstreamUnavailable):
