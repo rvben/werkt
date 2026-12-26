@@ -815,6 +815,7 @@ func (s *Store) AcquireRun(ctx context.Context, workerID string, leaseDuration t
 			SET status = 'running', attempt = attempt + 1, lease_owner = $1,
 				lease_expires_at = now() + $2::interval,
 				started_at = COALESCE(started_at, now()), error = '',
+				capacity_deadline = CASE WHEN candidate.waited THEN r.capacity_deadline END,
 				unreachable_deadline = CASE WHEN candidate.waited THEN r.unreachable_deadline END,
 				replay_state = CASE WHEN r.automation_id = $3 THEN COALESCE(snapshot.value, '{}'::jsonb) END,
 				replay_state_version = CASE WHEN r.automation_id = $3 THEN COALESCE(snapshot.version, 0) END

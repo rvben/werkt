@@ -172,7 +172,7 @@ When Husker refuses to create an automation's VM to preserve host memory, Werkt 
 
 When Husker cannot be reached before the automation's command is sent, Werkt also puts the run back in the queue without spending an attempt. This covers a refused, dropped or unanswered connection while Werkt removes earlier VMs, prepares the image, creates the VM, or uploads files. Werkt checks again after 15 to 30 seconds. If a check 30 minutes or more after the first one still finds Husker unreachable, the run fails with the reason `runner_unreachable`. A scheduled run gives way sooner: it fails at the first such check after its schedule has queued another run, so a long outage leaves one waiting run per schedule. A check that does reach Husker lets the run go ahead, even when the next scheduled run is already queued.
 
-An attempt has 30 minutes to wait for capacity and, separately, 30 minutes to wait for a connection, each counted from the first time it had to. A later attempt gets its own time to wait for a connection.
+An attempt has 30 minutes to wait for capacity and, separately, 30 minutes to wait for a connection, each counted from the first time it had to. A later attempt gets its own.
 
 Once the automation's command may have reached Husker, a lost connection hides whether the automation ran. That attempt fails and uses the configured retry budget. The same holds for an error Husker itself returns, and for a step that runs out of its own time after Husker accepted the connection. A command that never got a connection was never sent, so that run waits.
 

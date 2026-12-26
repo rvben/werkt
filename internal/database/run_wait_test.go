@@ -270,7 +270,7 @@ func TestLaterAttemptWaitsForItsOwnDeadline(t *testing.T) {
 	for _, wait := range []struct {
 		deadline string
 		err      error
-	}{{"unreachable_deadline", errUnreachable}} {
+	}{{"capacity_deadline", domain.ErrRunnerCapacity}, {"unreachable_deadline", errUnreachable}} {
 		t.Run(wait.deadline, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()

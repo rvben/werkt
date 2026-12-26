@@ -40,7 +40,7 @@ func runnerWaitFor(err error) (runnerWait, bool) {
 // waitForRunner puts a claimed run back in the queue, or fails it when its wait
 // is over. An attempt may wait 30 minutes for capacity and 30 minutes for a
 // runner that cannot be reached, each counted from the first time it had to. A
-// claim that does not follow a wait clears the second. A scheduled run stops waiting
+// claim that does not follow a wait clears both. A scheduled run stops waiting
 // for an unreachable runner sooner when its schedule has queued another run
 // since, so a long outage does not leave a backlog. It returns the resulting
 // status and the number of attempts spent.
