@@ -4,6 +4,36 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.6.4](https://github.com/rvben/werkt/compare/v0.6.3...v0.6.4) - 2026-12-26
+
+### Added
+
+- **runs**: replay failed offline state probes ([28ad92a](https://github.com/rvben/werkt/commit/28ad92a3060f9b74b2a6380a39c5aeb18d2c256d))
+- **notifications**: let an automation link its notification to the record it changed ([f6ce061](https://github.com/rvben/werkt/commit/f6ce061308b16f2838a65035e287e4001795dc8f))
+
+### Fixed
+
+- **runs**: never overlap runs of an automation that forbids it ([8b3b312](https://github.com/rvben/werkt/commit/8b3b31216cf5d33b85c334384a229742dcb2bfaa))
+- **husker**: do not hold up runs while another image is imported ([eae5001](https://github.com/rvben/werkt/commit/eae50015c95a0c55ba73b25cddee1871a1ff779b))
+- **deploy**: finish a cancellation whose worker is gone ([1b2dadc](https://github.com/rvben/werkt/commit/1b2dadcdec24016404637d6e4e8fa4e1460d96f1))
+- contain a panic to the run or deployment that caused it ([10be48f](https://github.com/rvben/werkt/commit/10be48fbe2272fd32f6e0cb0db70c754aa6d923f))
+- **ntfy**: skip a message that cannot be stored ([3380ea5](https://github.com/rvben/werkt/commit/3380ea54bb9c757cabbe076e86ebe7bd4ee48d12))
+- **manifest**: refuse more retries than a run can record ([86ea0ed](https://github.com/rvben/werkt/commit/86ea0ed5d573b4c5113256cb85130159acd739c5))
+- **scheduler**: keep one failing schedule from stopping the others ([36f39ab](https://github.com/rvben/werkt/commit/36f39ab3a27aeed62eed415385c413add5e42d4a))
+- fail runs and deployments whose stored record cannot be read ([d49d62b](https://github.com/rvben/werkt/commit/d49d62b7aede006481025b580324321b552fa0bb))
+- **runs**: fail a run whose outcome the database refuses ([5ddefa0](https://github.com/rvben/werkt/commit/5ddefa07796468b53a0f929a22ba35ef0ab4614e))
+- record outcomes whose logs or errors are not valid text ([e8381ef](https://github.com/rvben/werkt/commit/e8381ef45c564f92a21ec780c92fd7977a5c8fc1))
+- **scheduler**: stop a schedule whose date never occurs ([e893cad](https://github.com/rvben/werkt/commit/e893cadada26b0653335e18e2c4bd19c550fb2d4))
+- **manifest**: refuse a cron that holds only a time zone ([7cede2f](https://github.com/rvben/werkt/commit/7cede2f58ae3b4625d81bca36e808c2797519fd9))
+- **authoring**: read draft schedules in full or stop with an error ([3d8c0c2](https://github.com/rvben/werkt/commit/3d8c0c292582b22903fdd5373e5db558058f1917))
+- **authoring**: pin the default drafting model to jev-1.14.0 ([d1945a8](https://github.com/rvben/werkt/commit/d1945a83d40389bc65a5ffd79f17d4956a93543d))
+- **runs**: defer Husker capacity denials without spending attempts ([c6d8655](https://github.com/rvben/werkt/commit/c6d8655a612c63fdc2fec23a4560ce9491446a08))
+- **ci**: use portable tools for workflow security checks ([cc98c0d](https://github.com/rvben/werkt/commit/cc98c0d5ef333d6302e444bc258e730d6bf53fb7))
+- **staging**: route deploys to the dedicated runner ([8f0e6df](https://github.com/rvben/werkt/commit/8f0e6df557943b63012fac7b2496b34c57cf4e7e))
+- **notifications**: group run failures and report recoveries ([c04d065](https://github.com/rvben/werkt/commit/c04d0654968a854a775ad5126e460f7ab7213bad))
+- **runner**: defer run attempts when Husker reserves memory ([ad5765d](https://github.com/rvben/werkt/commit/ad5765da93aedf7d63d1b4995e3284a94cad7424))
+- **investigation**: report pull request numbers as not_an_issue ([29b1b64](https://github.com/rvben/werkt/commit/29b1b6445f590ef9c3d41be0af09a615fc9a0659))
+
 ## [0.6.3](https://github.com/rvben/werkt/compare/v0.6.2...v0.6.3) - 2026-10-31
 
 ### Fixed
