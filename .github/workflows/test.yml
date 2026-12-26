@@ -35,24 +35,12 @@ jobs:
           go-version-file: go.mod
           cache: true
       - name: Check workflow security
-        run: ./scripts/check-workflow-security.sh
-      - name: Test Python SDK
-        env:
-          PYTHONPATH: sdk/python
-        run: python3 -m unittest discover -s sdk/python/tests -v
-      - name: Test supervised investigation adapter
-        run: python3 -m unittest discover -s scripts -p 'test_investigation.py' -v
-      - name: Test supervised issue dispatcher
-        env:
-          PYTHONPATH: scripts
-        run: python3 -m unittest discover -s deploy/investigator -v
+        run: make workflow-security
+      - name: Test Python SDK, investigation adapter and issue dispatcher
+        run: make test-python
       - name: Vet
-        run: go vet ./...
+        run: make vet
       - name: Test
-        run: go test ./... -count=1
-      - name: Verify Chrome availability
-        run: command -v google-chrome
+        run: make test
       - name: Test workspace browser contract
-        env:
-          WERKT_BROWSER_TESTS: "1"
-        run: go test ./internal/httpapi -run TestWorkspaceBrowserKeyboardFocusAndResponsiveModality -count=1
+        run: make test-browser

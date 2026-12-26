@@ -22,6 +22,6 @@ jobs:
             printf '%s\n' "$PUBLIC_SAFETY_PATTERNS" > .public-safety-denylist
           fi
       - name: Test privacy scanner
-        run: python3 -m unittest discover -s scripts -p 'test_public_safety.py' -v
+        run: make public-safety-test
       - name: Scan every reachable commit
-        run: ./scripts/check-public-safety.sh --history
+        run: make public-safety-scan
