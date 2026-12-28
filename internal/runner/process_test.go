@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"github.com/rvben/werkt/internal/domain"
+	"github.com/rvben/werkt/internal/provenance"
 	"github.com/rvben/werkt/internal/runner"
+	pythonsdk "github.com/rvben/werkt/sdk/python"
 )
 
 type staticSecrets map[string]string
@@ -439,5 +441,42 @@ func TestProcessRunnerDoesNotBlameTheAutomationForItsCallersDeadline(t *testing.
 	})
 	if !errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "timeout 10m") || !strings.Contains(err.Error(), "interrupted") {
 		t.Fatalf("Execute() error = %v, want an interruption by the caller, not the automation's own timeout", err)
+	}
+}
+
+func TestProcessRunnerPreservesPythonArtifact(t *testing.T) {
+	directory := t.TempDir()
+	if err := pythonsdk.Install(directory); err != nil {
+		t.Fatal(err)
+	}
+	for name, contents := range map[string]string{
+		"main.py": "import plan\nfrom werkt.steps import Step\nassert Step(plan.name).name == 'demo'\n",
+		"plan.py": "name = 'demo'\n",
+	} {
+		if err := os.WriteFile(filepath.Join(directory, name), []byte(contents), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := domain.RunnableRun{
+		Run:          domain.Run{ID: "run_test", AutomationID: "example", RevisionID: "rev_test"},
+		ArtifactPath: directory,
+		Manifest:     domain.Manifest{Runtime: domain.Runtime{Language: "python", Command: []string{"python3", "main.py"}}, Execution: domain.Execution{Timeout: "10s"}},
+	}
+	before, err := provenance.DigestDirectory(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker := runner.NewProcessRunner()
+	for i := 1; i <= 2; i++ {
+		if result, err := worker.Execute(t.Context(), run); err != nil {
+			t.Fatalf("run %d: %v %s", i, err, result.Logs)
+		}
+		after, err := provenance.DigestDirectory(directory)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after != before {
+			t.Fatalf("Python imports changed signed artifact after run %d", i)
+		}
 	}
 }

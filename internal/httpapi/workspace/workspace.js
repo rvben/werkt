@@ -1477,6 +1477,30 @@
     if (moveFocus) diagnosisContent.querySelector(`[data-diagnosis-tab="${tab}"]`)?.focus();
   }
 
+  function renderStepProgress(workflow) {
+    if (!workflow || typeof workflow.job !== "string" || !workflow.steps || Array.isArray(workflow.steps)) return "";
+    const rows = Object.entries(workflow.steps);
+    const states = ["ready", "waiting", "running", "retry", "failed", "done"];
+    if (!rows.length || !rows.every(([, step]) => states.includes(step?.status)
+      && Array.isArray(step.needs) && step.needs.every(item => typeof item === "string"))) return "";
+    const done = rows.filter(([, step]) => step.status === "done").length;
+    return `<section class="step-progress" aria-label="Workflow steps">
+      <header><strong>${escapeHTML(workflow.job)}</strong><span>${done} of ${rows.length} complete</span></header>
+      <ol>${rows.map(([name, step]) => {
+        const details = [];
+        if (step.needs.length) details.push("After " + step.needs.join(", "));
+        if (Number.isInteger(step.attempt)) details.push("Attempt " + step.attempt);
+        if (typeof step.error === "string") details.push(step.error);
+        if (typeof step.retryAt === "string") details.push("Retry " + step.retryAt);
+        if (typeof step.fleet?.arch === "string" && typeof step.fleet.os === "string") details.push("Fleet · " + step.fleet.os + "/" + step.fleet.arch);
+        if (Number.isInteger(step.fleet?.cpus)) details.push(step.fleet.cpus + (step.fleet.cpus === 1 ? " CPU" : " CPUs"));
+        if (Number.isInteger(step.fleet?.memory_mib)) details.push(step.fleet.memory_mib + " MiB RAM");
+        if (Number.isInteger(step.fleet?.disk_mib)) details.push(step.fleet.disk_mib + " MiB disk");
+        return `<li data-step-state="${step.status}"><strong>${escapeHTML(name)}</strong><span>${step.status}</span>
+          <small>${escapeHTML(details.join(" · "))}</small></li>`;
+      }).join("")}</ol></section>`;
+  }
+
   function diagnosisTabContent(run) {
     if (state.diagnosisTab === "journey") {
       const approvals = state.approvals.filter((approval) => approval.automationId === run.automationId);
@@ -1487,7 +1511,7 @@
       return `<div class="copy-row"><button class="button button-quiet" type="button" data-copy="logs">${icon("copy")}Copy logs</button></div><pre class="code-block">${escapeHTML(run.logs || "This run produced no stdout or stderr output.")}</pre>`;
     }
     if (state.diagnosisTab === "output") {
-      return `<div class="copy-row"><button class="button button-quiet" type="button" data-copy="output">${icon("copy")}Copy output</button></div><pre class="code-block">${escapeHTML(prettyJSON(run.result) || "This run produced no structured result.")}</pre>`;
+      return `${renderStepProgress(run.result?.workflow)}<div class="copy-row"><button class="button button-quiet" type="button" data-copy="output">${icon("copy")}Copy output</button></div><pre class="code-block">${escapeHTML(prettyJSON(run.result) || "This run produced no structured result.")}</pre>`;
     }
     return `<dl class="diagnosis-facts"><dt>Automation</dt><dd>${escapeHTML(run.automationId)}</dd><dt>Created</dt><dd class="tabular">${escapeHTML(formatDate(run.createdAt))}</dd><dt>Started</dt><dd class="tabular">${escapeHTML(formatDate(run.startedAt))}</dd><dt>Finished</dt><dd class="tabular">${escapeHTML(formatDate(run.finishedAt))}</dd><dt>Attempts</dt><dd>${escapeHTML(`${run.attempt} of ${run.maxAttempts}`)}</dd></dl><details class="technical-disclosure"><summary>Technical details</summary><dl class="technical-grid">${technicalFact("Run", run.id)}${technicalFact("Revision", run.revisionId)}${technicalFact("Event", run.eventId)}</dl></details>`;
   }

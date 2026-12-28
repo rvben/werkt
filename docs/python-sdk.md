@@ -183,3 +183,59 @@ transport.assert_finished()
 
 Assert recorded methods, URLs, headers, and bodies when a connector's request
 shape matters. Never put real credentials in fixtures.
+
+## Resumable step graphs
+
+Use a plan when a job has independent tasks or a worker needs to resume after
+losing its connection. Enable automation state and set concurrency to
+`forbid`. Share the same plan definition between the handler and worker.
+
+```python
+from datetime import datetime, timezone
+from werkt import DurableWorkflow, execute
+from werkt.steps import Fleet, Plan, Step
+
+plan = Plan(
+    Step("inspect"),
+    Step("index", ("inspect",)),
+    Step("convert", ("inspect",), timeout=900, attempts=3,
+         fleet=Fleet("linux", "x64", 2, 1536, 4096, ("converter",))),
+    Step("verify", ("index", "convert")),
+)
+
+def handle(event, context):
+    now = datetime.now(timezone.utc)
+    flow = DurableWorkflow(context)
+    job, _ = flow.start(event.data["job"], "ready", now)
+    response = plan.dispatch(job, event.data, now)
+    flow.commit()
+    return response
+
+if __name__ == "__main__":
+    execute(handle)
+```
+
+On the trusted worker, call `drive(exchange, plan, work, parallelism=2)` from
+`werkt.steps`. Implement `exchange` to attach an immutable job ID, submit one
+event, and return the committed result of that run. Reuse an event's
+idempotency key on transport retries. The SDK rejects a mismatched plan digest.
+Run Output displays the step snapshot returned by each event.
+
+The worker receives a task with its name, input references, deadline, attempt
+ticket and stable operation key. Have `work(task)` verify its inputs, perform
+the operation and return a bounded artifact reference. Pass
+`plan.steps["convert"].fleet.arguments()` to the Fleet client for placement.
+The worker owns file transfer, isolation and verification. Use
+`Step.requires` and the driver's `capabilities` tuple for worker selection.
+Authenticate workers and enforce authorization in the application.
+
+A deadline fences late results. It cannot stop an external process or undo a
+write. Protect outputs against concurrent writers and use the operation key to
+deduplicate effects across retries. A failed task records its exception class.
+Invoke the driver again after backoff or lease expiry. No worker waits through
+a scheduled retry. A status event refreshes the snapshot without claiming work.
+
+An authorized `replay` event names one attempted step. It discards its record
+and every dependent record, including operation keys, and refuses to invalidate
+active leases. Restrict replay of irreversible actions. Size the registry for
+the configured state byte limit, including attempt history and active jobs.

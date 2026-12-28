@@ -189,6 +189,10 @@ func (r *ProcessRunner) Execute(parent context.Context, run domain.RunnableRun) 
 
 	command := commandInGroup(ctx, run.Manifest.Runtime.Command)
 	command.Dir = run.ArtifactPath
+	if run.Manifest.Runtime.Language == "python" {
+		// Imports must leave the attested tree intact for the next run.
+		resolved.values["PYTHONDONTWRITEBYTECODE"] = "1"
+	}
 	resolved.values["WERKT_STATE_MAX_BYTES"] = fmt.Sprint(r.maxStateBytes)
 	command.Env = append(inheritedRuntimeEnvironment(), runtimeEnvironment(run, eventPath, resultPath, controlPath, statePath, resolved.values)...)
 	var stdout, stderr bytes.Buffer

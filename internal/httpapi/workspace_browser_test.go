@@ -65,6 +65,7 @@ func TestWorkspaceBrowserKeyboardFocusAndResponsiveModality(t *testing.T) {
 		"flowTabPanelsResolve",
 		"helpShortcut",
 		"journeyAccessible",
+		"stepProgress",
 		"logsDirect",
 		"mobileSearchEscape",
 		"operatorScopeVisible",
@@ -288,7 +289,7 @@ func workspaceBrowserFixture(response http.ResponseWriter, request *http.Request
 	case "/api/v1/runs":
 		writeBrowserJSON(response, `[{"id":"run_test","automationId":"test-automation","revisionId":"rev_test","eventId":"evt_test","status":"failed","attempt":2,"maxAttempts":2,"createdAt":"2026-08-23T18:42:00Z","startedAt":"2026-08-23T18:42:00Z","finishedAt":"2026-08-23T18:42:01Z","error":"fixture failure","logs":"fixture log"}]`)
 	case "/api/v1/runs/run_test":
-		writeBrowserJSON(response, `{"id":"run_test","automationId":"test-automation","revisionId":"rev_test","eventId":"evt_test","status":"failed","attempt":2,"maxAttempts":2,"createdAt":"2026-08-23T18:42:00Z","startedAt":"2026-08-23T18:42:00Z","finishedAt":"2026-08-23T18:42:01Z","error":"fixture failure","logs":"fixture log","event":{"id":"evt_test","occurredAt":"2026-08-23T18:41:59Z","receivedAt":"2026-08-23T18:42:00Z","trigger":{"automation":"test-automation","id":"recording-complete","type":"webhook"},"metadata":{"source":"webhook"}}}`)
+		writeBrowserJSON(response, `{"id":"run_test","result":{"workflow":{"job":"sample","steps":{"read":{"needs":[],"status":"done"},"encode":{"needs":["read"],"status":"failed","attempt":2,"error":"capacity","fleet":{"os":"linux","arch":"x64","cpus":2,"memory_mib":1536,"disk_mib":4096}}}}},"automationId":"test-automation","revisionId":"rev_test","eventId":"evt_test","status":"failed","attempt":2,"maxAttempts":2,"createdAt":"2026-08-23T18:42:00Z","startedAt":"2026-08-23T18:42:00Z","finishedAt":"2026-08-23T18:42:01Z","error":"fixture failure","logs":"fixture log","event":{"id":"evt_test","occurredAt":"2026-08-23T18:41:59Z","receivedAt":"2026-08-23T18:42:00Z","trigger":{"automation":"test-automation","id":"recording-complete","type":"webhook"},"metadata":{"source":"webhook"}}}`)
 	case "/api/v1/approvals":
 		writeBrowserJSON(response, `[{"id":"apr_test","automationId":"test-automation","revisionId":"rev_test","requestedByRunId":"run_test","key":"publish","status":"pending","title":"Publish recording?","description":"Confirm the final title.","fields":[{"id":"title","label":"Title","type":"text","required":true,"value":"Sunday service"}],"actions":[{"id":"approve","label":"Publish","style":"primary","requiresFields":true},{"id":"reject","label":"Skip","style":"neutral"}],"expiresAt":"2026-08-31T18:42:00Z","createdAt":"2026-08-30T18:42:00Z"}]`)
 	case "/api/v1/approvals/apr_test":
@@ -444,6 +445,9 @@ const workspaceBrowserDriver = `
       document.querySelector("#run-dialog").close();
       document.querySelector("[data-run]").click();
       await waitFor(() => document.querySelector('[data-diagnosis-tab="journey"]'));
+      document.querySelector('[data-diagnosis-tab="output"]').click();
+      const steps = document.querySelector("#diagnosis-panel-output .step-progress");
+      results.stepProgress = Boolean(steps && ["read", "encode", "failed", "capacity", "1 of 2", "linux/x64", "2 CPUs", "1536 MiB RAM", "4096 MiB disk"].every(t => steps.textContent.includes(t)));
       document.querySelector('[data-diagnosis-tab="journey"]').click();
       results.journeyAccessible = document.querySelector("#diagnosis-panel-journey").textContent.includes("Approval requested")
         && document.querySelector("#diagnosis-panel-journey").textContent.includes("Operator");
