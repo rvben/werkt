@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.6.5](https://github.com/rvben/werkt/compare/v0.6.4...v0.6.5) - 2026-12-28
+
+### Added
+
+- **workflows**: surface job progress and step retries in the workspace ([0d8a3c5](https://github.com/rvben/werkt/commit/0d8a3c53ff27b629f75113eb0c6db6662118b943))
+- **workflows**: resume dependent Python steps across worker restarts ([c0575fe](https://github.com/rvben/werkt/commit/c0575fea3026f01ef04bae13d5be0a251fd51e93))
+
+### Fixed
+
+- **runs**: give a later attempt its own time to wait for capacity ([9810117](https://github.com/rvben/werkt/commit/9810117e9c2af6266a4f6c1a78a23a5412c2e7fa))
+- **husker**: let runs wait while Husker is unreachable ([f9f05f8](https://github.com/rvben/werkt/commit/f9f05f8529b1a79bf4cfd3d0e33b761706fed8d0))
+
 ## [0.6.4](https://github.com/rvben/werkt/compare/v0.6.3...v0.6.4) - 2026-12-26
 
 ### Added
