@@ -792,6 +792,21 @@
     connectFlowPorts();
   }
 
+  function renderWorkflowList(jobs) {
+    if (!jobs?.length) return "";
+    return `<section class="workspace-section" aria-labelledby="workflow-heading">
+      <div class="section-heading"><div><h3 id="workflow-heading">Workflow progress</h3>
+        <p>Last recorded steps per job in the 100 most recent runs</p></div></div>
+      <div class="workflow-list">${jobs.map(job => {
+        const status = job.state === "complete" ? "succeeded" : statusClass(job.state);
+        return `<button type="button" data-run="${escapeHTML(job.runId)}">
+          <span class="status-badge status-${status}">${escapeHTML(capitalize(job.state))}</span>
+          <span><strong>${escapeHTML(job.job)}</strong>${job.focus?.length ? `<small>${escapeHTML(job.focus.join(", "))}</small>` : ""}</span>
+          <span class="tabular">${job.done} of ${job.total} complete<small>${relativeTimeElement(job.recordedAt)}</small></span>
+          ${icon("runs")}</button>`;
+      }).join("")}</div></section>`;
+  }
+
   function renderAutomationOverview(detail, runtime, execution, activeRevision, triggers, recentRuns, health) {
     return `
         <dl class="facts">
@@ -801,6 +816,7 @@
           <div class="fact"><dt>Run safety</dt><dd>${escapeHTML(executionProtection(execution))}</dd></div>
         </dl>
         ${renderAutomationTechnicalDetails(detail, activeRevision, runtime, execution)}
+        ${renderWorkflowList(detail.workflows)}
 
         <section class="workspace-section" aria-labelledby="triggers-heading">
           <div class="section-heading"><div><h3 id="triggers-heading">Triggers</h3><p>${triggers.length} configured event ${triggers.length === 1 ? "source" : "sources"}</p></div></div>
@@ -1477,27 +1493,70 @@
     if (moveFocus) diagnosisContent.querySelector(`[data-diagnosis-tab="${tab}"]`)?.focus();
   }
 
+  function attemptLabel(attempt, record) {
+    const parts = [];
+    if (Number.isInteger(attempt)) parts.push("Attempt " + attempt);
+    if (typeof record.error === "string") parts.push(record.error);
+    if (typeof record.started === "string" && typeof record.finished === "string" &&
+        Date.parse(record.finished) >= Date.parse(record.started)) {
+      parts.push(deploymentDuration({createdAt: record.started, finishedAt: record.finished}));
+    }
+    return parts.join(" · ");
+  }
+
   function renderStepProgress(workflow) {
     if (!workflow || typeof workflow.job !== "string" || !workflow.steps || Array.isArray(workflow.steps)) return "";
     const rows = Object.entries(workflow.steps);
     const states = ["ready", "waiting", "running", "retry", "failed", "done"];
     if (!rows.length || !rows.every(([, step]) => states.includes(step?.status)
       && Array.isArray(step.needs) && step.needs.every(item => typeof item === "string"))) return "";
+    // JSON object order does not preserve the plan's dependency order.
+    const pending = new Map(rows.map(([name, step]) => [name, step.needs.length]));
+    const children = new Map(rows.map(([name]) => [name, []]));
+    const order = rows.filter(([, step]) => !step.needs.length).map(([name]) => name);
+    for (const [name, step] of rows) {
+      for (const parent of step.needs) children.get(parent)?.push(name);
+    }
+    for (const name of order) {
+      for (const child of children.get(name)) {
+        pending.set(child, pending.get(child) - 1);
+        if (!pending.get(child)) order.push(child);
+      }
+    }
+    if (order.length !== rows.length) return "";
     const done = rows.filter(([, step]) => step.status === "done").length;
     return `<section class="step-progress" aria-label="Workflow steps">
       <header><strong>${escapeHTML(workflow.job)}</strong><span>${done} of ${rows.length} complete</span></header>
-      <ol>${rows.map(([name, step]) => {
+      <ol>${order.map(name => {
+        const step = workflow.steps[name];
         const details = [];
         if (step.needs.length) details.push("After " + step.needs.join(", "));
-        if (Number.isInteger(step.attempt)) details.push("Attempt " + step.attempt);
-        if (typeof step.error === "string") details.push(step.error);
-        if (typeof step.retryAt === "string") details.push("Retry " + step.retryAt);
-        if (typeof step.fleet?.arch === "string" && typeof step.fleet.os === "string") details.push("Fleet · " + step.fleet.os + "/" + step.fleet.arch);
+        const attempt = attemptLabel(step.attempt, step);
+        if (attempt) details.push(attempt);
+        if (typeof step.retryAt === "string") details.push("Retry from " + step.retryAt);
+        if (step.status === "running" && typeof step.deadline === "string") details.push("Deadline " + step.deadline);
+        if (Array.isArray(step.requires) && step.requires.length && step.requires.every(x => typeof x === "string")) {
+          details.push("Requires " + step.requires.join(", "));
+        }
+        if (typeof step.fleet?.arch === "string" && typeof step.fleet.os === "string") details.push("Fleet request · " + step.fleet.os + "/" + step.fleet.arch);
+        const capabilities = step.fleet?.capabilities;
+        if (Array.isArray(capabilities) && capabilities.length && capabilities.every(x => typeof x === "string")) {
+          details.push(capabilities.join(", "));
+        }
         if (Number.isInteger(step.fleet?.cpus)) details.push(step.fleet.cpus + (step.fleet.cpus === 1 ? " CPU" : " CPUs"));
         if (Number.isInteger(step.fleet?.memory_mib)) details.push(step.fleet.memory_mib + " MiB RAM");
         if (Number.isInteger(step.fleet?.disk_mib)) details.push(step.fleet.disk_mib + " MiB disk");
+        if (step.status === "done" && typeof step.execution === "string" && step.execution.trim()) {
+          details.push("Execution path · " + step.execution);
+        } else if (step.fleet && step.attempt) {
+          details.push("Placement unavailable");
+        }
+        const history = Array.isArray(step.history) ? step.history.flatMap((item, index) =>
+          typeof item?.error === "string" ? [attemptLabel(index + 1, item)] : []) : [];
         return `<li data-step-state="${step.status}"><strong>${escapeHTML(name)}</strong><span>${step.status}</span>
-          <small>${escapeHTML(details.join(" · "))}</small></li>`;
+          <small>${escapeHTML(details.join(" · "))}</small>
+          ${history.length ? `<details><summary>Previous attempts (${history.length})</summary>
+            ${history.map(label => `<small>${escapeHTML(label)}</small>`).join("")}</details>` : ""}</li>`;
       }).join("")}</ol></section>`;
   }
 
@@ -1513,7 +1572,7 @@
     if (state.diagnosisTab === "output") {
       return `${renderStepProgress(run.result?.workflow)}<div class="copy-row"><button class="button button-quiet" type="button" data-copy="output">${icon("copy")}Copy output</button></div><pre class="code-block">${escapeHTML(prettyJSON(run.result) || "This run produced no structured result.")}</pre>`;
     }
-    return `<dl class="diagnosis-facts"><dt>Automation</dt><dd>${escapeHTML(run.automationId)}</dd><dt>Created</dt><dd class="tabular">${escapeHTML(formatDate(run.createdAt))}</dd><dt>Started</dt><dd class="tabular">${escapeHTML(formatDate(run.startedAt))}</dd><dt>Finished</dt><dd class="tabular">${escapeHTML(formatDate(run.finishedAt))}</dd><dt>Attempts</dt><dd>${escapeHTML(`${run.attempt} of ${run.maxAttempts}`)}</dd></dl><details class="technical-disclosure"><summary>Technical details</summary><dl class="technical-grid">${technicalFact("Run", run.id)}${technicalFact("Revision", run.revisionId)}${technicalFact("Event", run.eventId)}</dl></details>`;
+    return `${renderStepProgress(run.result?.workflow)}<dl class="diagnosis-facts"><dt>Automation</dt><dd>${escapeHTML(run.automationId)}</dd><dt>Created</dt><dd class="tabular">${escapeHTML(formatDate(run.createdAt))}</dd><dt>Started</dt><dd class="tabular">${escapeHTML(formatDate(run.startedAt))}</dd><dt>Finished</dt><dd class="tabular">${escapeHTML(formatDate(run.finishedAt))}</dd><dt>Attempts</dt><dd>${escapeHTML(`${run.attempt} of ${run.maxAttempts}`)}</dd></dl><details class="technical-disclosure"><summary>Technical details</summary><dl class="technical-grid">${technicalFact("Run", run.id)}${technicalFact("Revision", run.revisionId)}${technicalFact("Event", run.eventId)}</dl></details>`;
   }
 
   function renderRunFailure(run) {

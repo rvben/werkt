@@ -219,7 +219,19 @@ On the trusted worker, call `drive(exchange, plan, work, parallelism=2)` from
 `werkt.steps`. Implement `exchange` to attach an immutable job ID, submit one
 event, and return the committed result of that run. Reuse an event's
 idempotency key on transport retries. The SDK rejects a mismatched plan digest.
-Run Output displays the step snapshot returned by each event.
+The automation overview shows the latest valid snapshot of each job in the
+100 most recent runs. A successful event can record a failed step. The overview
+highlights failed steps first, then retries, running, ready and waiting steps.
+It lists up to three step names in the highlighted state. Superseded jobs drop
+out of the overview.
+
+Select a job to open its recorded run. Summary and Output show steps in
+dependency order, with attempt history, retry times and resource requests.
+These are snapshots at event completion. A retry time is the earliest time
+another worker can claim the step. It does not schedule an event.
+A completed step can include an application-supplied `execution` label
+describing the verified execution path. A Fleet request alone cannot identify
+the assigned host. Keep private data out of job names and labels.
 
 The worker receives a task with its name, input references, deadline, attempt
 ticket and stable operation key. Have `work(task)` verify its inputs, perform

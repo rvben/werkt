@@ -66,6 +66,9 @@ func TestWorkspaceBrowserKeyboardFocusAndResponsiveModality(t *testing.T) {
 		"helpShortcut",
 		"journeyAccessible",
 		"stepProgress",
+		"workflowOverview",
+		"workflowDiagnosis",
+		"workflowOrder",
 		"logsDirect",
 		"mobileSearchEscape",
 		"operatorScopeVisible",
@@ -283,13 +286,14 @@ func workspaceBrowserFixture(response http.ResponseWriter, request *http.Request
 		writeBrowserJSON(response, `{
 			"id":"test-automation","project":"Operations","folder":"Tests","description":"Browser contract fixture","labels":[],"enabled":true,"activeRevisionId":"rev_test",
 			"latestRun":{"id":"run_test","status":"failed","createdAt":"2026-08-23T18:42:00Z"},
+			"workflows":[{"job":"sample","state":"failed","runId":"run_test","recordedAt":"2026-08-23T18:42:01Z","done":1,"total":2,"focus":["encode"]}],
 			"manifest":{"runtime":{"language":"Go","image":"local"},"execution":{"concurrency":"forbid","timeout":"5m"}},
 			"triggers":[{"id":"recording-complete","type":"webhook","enabled":true,"config":{"provider":"zoom"}}],"revisions":[{"id":"rev_test","contentHash":"sha256:test","createdAt":"2026-08-23T18:42:00Z","active":true,"provenance":{"artifactDigest":"sha256:artifact"}}]
 		}`)
 	case "/api/v1/runs":
 		writeBrowserJSON(response, `[{"id":"run_test","automationId":"test-automation","revisionId":"rev_test","eventId":"evt_test","status":"failed","attempt":2,"maxAttempts":2,"createdAt":"2026-08-23T18:42:00Z","startedAt":"2026-08-23T18:42:00Z","finishedAt":"2026-08-23T18:42:01Z","error":"fixture failure","logs":"fixture log"}]`)
 	case "/api/v1/runs/run_test":
-		writeBrowserJSON(response, `{"id":"run_test","result":{"workflow":{"job":"sample","steps":{"read":{"needs":[],"status":"done"},"encode":{"needs":["read"],"status":"failed","attempt":2,"error":"capacity","fleet":{"os":"linux","arch":"x64","cpus":2,"memory_mib":1536,"disk_mib":4096}}}}},"automationId":"test-automation","revisionId":"rev_test","eventId":"evt_test","status":"failed","attempt":2,"maxAttempts":2,"createdAt":"2026-08-23T18:42:00Z","startedAt":"2026-08-23T18:42:00Z","finishedAt":"2026-08-23T18:42:01Z","error":"fixture failure","logs":"fixture log","event":{"id":"evt_test","occurredAt":"2026-08-23T18:41:59Z","receivedAt":"2026-08-23T18:42:00Z","trigger":{"automation":"test-automation","id":"recording-complete","type":"webhook"},"metadata":{"source":"webhook"}}}`)
+		writeBrowserJSON(response, `{"id":"run_test","result":{"workflow":{"job":"sample","steps":{"encode":{"needs":["read"],"status":"failed","attempt":3,"error":"capacity","requires":["media"],"started":"2026-08-23T18:41:30Z","finished":"2026-08-23T18:41:35Z","history":[null,{"error":"TimeoutError","started":"2026-08-23T18:40:00Z","finished":"2026-08-23T18:40:30Z"}],"fleet":{"capabilities":["encode-video"],"os":"linux","arch":"x64","cpus":2,"memory_mib":1536,"disk_mib":4096}},"read":{"needs":[],"status":"done","execution":"Recording host"}}}},"automationId":"test-automation","revisionId":"rev_test","eventId":"evt_test","status":"failed","attempt":2,"maxAttempts":2,"createdAt":"2026-08-23T18:42:00Z","startedAt":"2026-08-23T18:42:00Z","finishedAt":"2026-08-23T18:42:01Z","error":"fixture failure","logs":"fixture log","event":{"id":"evt_test","occurredAt":"2026-08-23T18:41:59Z","receivedAt":"2026-08-23T18:42:00Z","trigger":{"automation":"test-automation","id":"recording-complete","type":"webhook"},"metadata":{"source":"webhook"}}}`)
 	case "/api/v1/approvals":
 		writeBrowserJSON(response, `[{"id":"apr_test","automationId":"test-automation","revisionId":"rev_test","requestedByRunId":"run_test","key":"publish","status":"pending","title":"Publish recording?","description":"Confirm the final title.","fields":[{"id":"title","label":"Title","type":"text","required":true,"value":"Sunday service"}],"actions":[{"id":"approve","label":"Publish","style":"primary","requiresFields":true},{"id":"reject","label":"Skip","style":"neutral"}],"expiresAt":"2026-08-31T18:42:00Z","createdAt":"2026-08-30T18:42:00Z"}]`)
 	case "/api/v1/approvals/apr_test":
@@ -443,8 +447,13 @@ const workspaceBrowserDriver = `
         && document.querySelector("#run-target-instance").textContent.length > 0
         && document.querySelector("#run-target-actor").textContent === "workspace:local";
       document.querySelector("#run-dialog").close();
-      document.querySelector("[data-run]").click();
+      const job = document.querySelector(".workflow-list [data-run]");
+      results.workflowOverview = Boolean(job && job.dataset.run === "run_test" && ["sample", "Failed", "encode", "1 of 2"].every(t => job.textContent.includes(t)));
+      (job || document.querySelector("[data-run]")).click();
       await waitFor(() => document.querySelector('[data-diagnosis-tab="journey"]'));
+      const summary = document.querySelector("#diagnosis-panel-summary .step-progress");
+      results.workflowOrder = Array.from(summary?.querySelectorAll("li > strong") || [], node => node.textContent).join(",") === "read,encode";
+      results.workflowDiagnosis = Boolean(summary && ["Recording host", "Attempt 3", "5.0s", "Attempt 2", "TimeoutError", "30s", "media", "Fleet request", "encode-video", "Placement unavailable"].every(t => summary.textContent.includes(t)));
       document.querySelector('[data-diagnosis-tab="output"]').click();
       const steps = document.querySelector("#diagnosis-panel-output .step-progress");
       results.stepProgress = Boolean(steps && ["read", "encode", "failed", "capacity", "1 of 2", "linux/x64", "2 CPUs", "1536 MiB RAM", "4096 MiB disk"].every(t => steps.textContent.includes(t)));

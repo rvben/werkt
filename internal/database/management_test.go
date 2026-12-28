@@ -328,4 +328,61 @@ func TestManagementLifecycleIntegration(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("idempotent replay did not resume after concurrent run and activation committed")
 	}
+
+	// Several successful events can describe one workflow, including failed steps.
+	for i, result := range []string{
+		`{"workflow":{"job":"sample","state":"complete","steps":{"encode":{"status":"done","needs":[]}}}}`,
+		`{"workflow":{"job":"sample","state":"failed","steps":{"read":{"needs":[],"status":"done","artifact":"private"},"encode":{"needs":["read"],"status":"failed","error":"private"}}},"task":{"ticket":"private"}}`,
+		`{"workflow":{"job":"other","state":"running","steps":{"write":{"status":"retry","needs":[]}}}}`,
+		`{"workflow":{"job":"sample","state":"running","steps":{"a":{"status":"broken","needs":[]}}}}`,
+	} {
+		if _, err := store.pool.Exec(ctx, `
+			UPDATE runs SET status='succeeded', result=$1, finished_at=now()+$2*interval '1 second'
+			WHERE id=$3`, result, i, []string{runPage[0].ID, runPage[1].ID, olderRuns[0].ID, concurrentRunID}[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	detail, err = store.GetAutomation(ctx, value.Metadata.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(detail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var response struct {
+		Workflows []struct {
+			Job, State, RunID string
+			Done, Total       int
+			Focus             []string
+		}
+	}
+	if err := json.Unmarshal(body, &response); err != nil {
+		t.Fatal(err)
+	}
+	jobs := response.Workflows
+	if len(jobs) != 2 || jobs[0].Job != "other" || jobs[0].State != "retry" ||
+		jobs[1].Job != "sample" || jobs[1].State != "failed" || jobs[1].RunID != runPage[1].ID ||
+		jobs[1].Done != 1 || jobs[1].Total != 2 || strings.Join(jobs[1].Focus, ",") != "encode" ||
+		strings.Contains(string(body), `"private"`) {
+		t.Fatalf("unexpected workflow summaries: %+v", jobs)
+	}
+	for _, needs := range []string{"missing", "encode"} {
+		if _, err := store.pool.Exec(ctx, `UPDATE runs SET result=jsonb_build_object('workflow',
+			jsonb_build_object('job','sample','state','running','steps',jsonb_build_object('encode',
+			jsonb_build_object('status','ready','needs',jsonb_build_array($1::text))))) WHERE id=$2`, needs, concurrentRunID); err != nil {
+			t.Fatal(err)
+		}
+		detail, err = store.GetAutomation(ctx, value.Metadata.Name)
+		if err != nil || len(detail.Workflows) != 2 || detail.Workflows[1].RunID != runPage[1].ID {
+			t.Fatalf("invalid dependency %q hid valid progress: %+v, %v", needs, detail.Workflows, err)
+		}
+	}
+	if _, err := store.pool.Exec(ctx, `UPDATE runs SET result='{"workflow":{"job":"sample","state":"superseded","steps":{}}}' WHERE id=$1`, concurrentRunID); err != nil {
+		t.Fatal(err)
+	}
+	detail, err = store.GetAutomation(ctx, value.Metadata.Name)
+	if err != nil || len(detail.Workflows) != 1 || detail.Workflows[0].Job != "other" {
+		t.Fatalf("superseded workflow still visible: %+v, %v", detail.Workflows, err)
+	}
 }

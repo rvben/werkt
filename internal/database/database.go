@@ -203,6 +203,7 @@ type RevisionArtifact struct {
 
 type AutomationDetail struct {
 	AutomationSummary
+	Workflows []WorkflowSummary `json:"workflows,omitempty"`
 	Manifest  domain.Manifest   `json:"manifest"`
 	Triggers  []TriggerSummary  `json:"triggers"`
 	Revisions []RevisionSummary `json:"revisions"`
@@ -1283,7 +1284,11 @@ func (s *Store) GetAutomation(ctx context.Context, automationID string) (Automat
 		}
 		value.Revisions = append(value.Revisions, revision)
 	}
-	return value, revisionRows.Err()
+	if err := revisionRows.Err(); err != nil {
+		return AutomationDetail{}, err
+	}
+	value.Workflows, err = s.recentWorkflows(ctx, automationID)
+	return value, err
 }
 
 func (s *Store) GetRevisionArtifact(ctx context.Context, automationID, revisionID string) (RevisionArtifact, error) {
